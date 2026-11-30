@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use crate::core::db::dir_hashes::dir_hashes_db::dir_hash_db_path;
+use crate::core::db::dir_hashes::dir_hashes_store::dir_hash_db_path;
 use crate::error::OxenError;
 use crate::model::{Commit, LocalRepository, MerkleHash, NewCommit};
 use crate::repositories::branches;
@@ -517,7 +517,7 @@ async fn check_versions(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::db::dir_hashes::dir_hashes_db::remove_from_cache_with_children;
+    use crate::core::db::dir_hashes::dir_hashes_store::remove_from_cache_with_children;
     use crate::core::db::merkle_node::MerkleNodeDB;
     use crate::model::Workspace;
     use crate::model::merkle_tree::node::{CommitNode, EMerkleTreeNode, MerkleTreeNode};
@@ -707,7 +707,7 @@ mod tests {
             assert_eq!(report.versions_checked, 1);
 
             let index = dir_hash_db_path(&repo, &commit);
-            remove_from_cache_with_children(&index)?;
+            remove_from_cache_with_children(&index);
             util::fs::remove_dir_all(&index)?;
             let report = verify_repo(&repo).await?;
 

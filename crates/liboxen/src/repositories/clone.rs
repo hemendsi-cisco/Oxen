@@ -480,6 +480,21 @@ mod tests {
                     !cloned_repo.is_remote_mode(),
                     "a clone is not in remote mode unless asked"
                 );
+                // A clone runs on the engines the server reports holding the repository on,
+                // rather than on anything chosen locally, so neither end reads it differently
+                // from the other.
+                let reported = remote_repo.backends();
+                assert_eq!(
+                    remote_repo.key_value_backend,
+                    Some(reported.key_value),
+                    "the server names the engines rather than leaving the clone to guess"
+                );
+                assert_eq!(remote_repo.merkle_node_backend, Some(reported.merkle_node));
+                // Reloaded rather than read off the clone's own struct, so this covers the
+                // config the clone wrote and the stores it left on disk agreeing with it.
+                let reopened = LocalRepository::from_dir(&cloned_repo.path)?;
+                assert_eq!(reopened.kv_backend(), reported.key_value);
+                assert_eq!(reopened.merkle_node_backend(), reported.merkle_node);
 
                 api::client::repositories::delete(&remote_repo).await?;
 

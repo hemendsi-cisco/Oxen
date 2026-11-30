@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::Path;
 
 use async_trait::async_trait;
 use clap::{Arg, Command};
@@ -29,7 +29,7 @@ impl RunCmd for DbCountCmd {
             return Err(anyhow::anyhow!("Must supply path"));
         };
 
-        let count = command::db::count(PathBuf::from(path))?;
+        let count = command::db::count(Path::new(path))?;
 
         println!("There are {count} entries in the database");
 

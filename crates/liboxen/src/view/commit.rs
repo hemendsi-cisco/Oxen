@@ -1,7 +1,12 @@
-use super::{Pagination, StatusMessage};
-use crate::model::{Commit, CommitStats};
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
+use serde_with::serde_as;
 use utoipa::ToSchema;
+
+use super::{Pagination, StatusMessage};
+use crate::model::merkle_tree::merkle_hash::MerkleHashAsString;
+use crate::model::{Commit, CommitStats, MerkleHash};
 
 #[derive(Deserialize, Serialize, Debug, ToSchema)]
 #[schema(
@@ -229,4 +234,33 @@ pub struct PathHistoryPage {
     pub page_number: usize,
     pub page_size: usize,
     pub has_more: bool,
+}
+
+/// One commit's directory hashes, as push and pull carry them.
+///
+/// Carries the hashes themselves rather than the key-value store's files, so the two ends need
+/// not be on the same engine. Paths are slash-separated, with the repository root as the empty
+/// string, which is the spelling [`DirHashes`](crate::core::db::dir_hashes::dir_hashes_store::DirHashes)
+/// stores and heals to on read, so a receiver stores what it is given unchanged.
+#[serde_as]
+#[derive(Deserialize, Serialize, Debug, Clone, ToSchema)]
+pub struct CommitDirHashes {
+    pub commit_id: String,
+    #[serde_as(as = "HashMap<_, MerkleHashAsString>")]
+    #[schema(value_type = HashMap<String, String>)]
+    pub dir_hashes: HashMap<String, MerkleHash>,
+}
+
+/// The dir hashes of several commits, as a request body or a response.
+#[derive(Deserialize, Serialize, Debug, ToSchema)]
+pub struct CommitsDirHashes {
+    pub commits: Vec<CommitDirHashes>,
+}
+
+#[derive(Deserialize, Serialize, Debug, ToSchema)]
+pub struct CommitsDirHashesResponse {
+    #[serde(flatten)]
+    #[schema(value_type = StatusMessage)]
+    pub status: StatusMessage,
+    pub commits: Vec<CommitDirHashes>,
 }

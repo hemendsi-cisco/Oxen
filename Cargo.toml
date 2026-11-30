@@ -114,7 +114,6 @@ opentelemetry-appender-tracing = "0.32"
 # exporter refuses to build for an `https://` endpoint, which disables export.
 opentelemetry-otlp = { version = "0.32", features = ["grpc-tonic", "gzip-http", "gzip-tonic", "logs", "tls-ring", "tls-roots", "trace"] }
 opentelemetry_sdk = { version = "0.32", features = ["rt-tokio"] }
-os_path = "0.8.0"
 page_size = "0.6.0"
 par-stream = { version = "0.10.2", features = ["runtime-tokio"] }
 parking_lot = "0.12.1"
@@ -128,6 +127,7 @@ pyo3-polars = { version = "0.28.0", features = ["dtype-full"] }
 qsv-sniffer = "0.12"
 rand = "0.10"
 rayon = "1.8.0"
+redb = "5.0.0"
 regex = "1.10.2"
 reqwest = { version = "0.13.2", features = ["multipart", "json", "gzip", "stream", "query"] }
 rmp-serde = "1.3.0"

@@ -38,6 +38,14 @@ If you want to change the default `IP ADDRESS` and `PORT` you can do so by passi
 $ oxen-server start -i 0.0.0.0 -p 4321
 ```
 
+## Running more than one server
+
+Give each `oxen-server` a sync directory of its own. One directory served by several servers at once is not a supported deployment, and the limit is in the storage engines rather than in a policy you can turn off: the default `rocksdb` key-value backend takes an exclusive lock on each store it opens, so a second server fails on every repository both of them serve, and DuckDB, which holds workspace data frames, excludes other processes the same way. Nothing coordinates multi-step writes across processes either — creating a repository writes a config, claims a name in the name table, and places a directory, and two servers racing would interleave those.
+
+For failover, run one server at a time with a standby that takes over the directory. To serve more load, shard: give each server its own sync directory and its own repositories. Pointing several servers at one S3 bucket does not change this, since `[storage]` governs where version files live while each server's metadata stays in its own sync directory.
+
+A running server holds a shared lock on `<sync dir>/server.lock`, which exists to stop a [backend migration](docs/migrations.md#move-a-server-onto-other-storage-engines) from converting stores out from under a live server. Servers do not exclude each other through it. It is a local-host advisory lock, so it is not a split-brain guard for servers on separate hosts sharing a filesystem.
+
 ## Storage Configuration
 
 Oxen has two TOML config files that govern where repository data is stored:
@@ -55,7 +63,7 @@ The `--config` flag is optional. When omitted, the server uses a conservative de
 $ oxen-server start --config /etc/oxen/server.toml
 ```
 
-The only table a self-hosted server configures is `[storage]`, and it is optional. A table the server does not recognize stops startup with an error rather than being skipped, so a misspelled section cannot leave the server quietly running a default you meant to replace.
+A self-hosted server configures two tables, `[storage]` and `[metadata]`, and both are optional. A table the server does not recognize stops startup with an error rather than being skipped, so a misspelled section cannot leave the server quietly running a default you meant to replace.
 
 ```toml
 [storage]
@@ -114,6 +122,42 @@ s3_region = "us-west-1"
 
 S3 backends require valid AWS credentials in the server's environment, picked up by the AWS SDK in the usual way (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `~/.aws/credentials` / instance role / etc.). The bucket region comes from `s3_region` in the config above.
 
+#### The `[metadata]` section
+
+`[storage]` governs where a repository's *file contents* live. `[metadata]` governs which embedded key-value engine holds its *metadata*: its branches, staged entries, workspace name index, merge conflicts, and commit-count cache.
+
+```toml
+[metadata]
+key_value_backend = "rocksdb"  # or "lmdb" or "redb"; defaults to "rocksdb"
+merkle_node_backend = "lmdb"   # or "redb"; defaults to "lmdb"
+name_table_backend = "lmdb"    # or "rocksdb" or "redb"; defaults to "lmdb"
+```
+
+- **`key_value_backend`** — the engine holding a repository's branches, staged entries, workspace name index, merge conflicts, and commit-count cache.
+- **`merkle_node_backend`** — the engine holding its Merkle tree nodes.
+- **`name_table_backend`** — the engine holding the server's name table, which maps each `{namespace}/{name}` to a repository UUID.
+
+Each is independent; setting one leaves the others on their defaults. Omitting the section leaves everything exactly where it has always been.
+
+The first two apply to repositories the server **creates**. Each engine writes its own on-disk format, so an engine is fixed when a repository is created and recorded in that repository's own config (see [the per-repo config](#per-repo-oxenconfigtoml)). Repositories created before a change go on being served on the engines that wrote them, and only new ones use the new values.
+
+`name_table_backend` works differently, because the table is one per server rather than one per repository. The server reads the engine off the table itself, so a table already on disk is served on the engine that wrote it and this setting decides only what a table that does not exist yet is created on.
+
+Because the engine on disk wins, a command run with the server stopped that creates the table first would pin an engine this setting never asked for. So `oxen-server seed-name-table` and `oxen-server place-repositories-by-uuid` both take `--config <path>`, which reads this same file, and `--name-table-backend <engine>`, which names the engine directly and takes precedence over `--config`. Pass one of them when running either command against a sync directory whose name table does not exist yet.
+
+Converting what already exists is [`oxen-server migrate-backend`](docs/migrations.md#move-a-server-onto-other-storage-engines), which takes `--config <path>` to convert onto the engines this same file names.
+
+A release carries all three engines, so any of these values works in any build. If you build `oxen-server` yourself and have settled on one engine, each is a Cargo feature and dropping the others drops their dependencies, which takes about seventy seconds off a clean build:
+
+```bash
+cargo build --release --no-default-features \
+  --features liboxen/duckdb,duckdb/bundled,liboxen/redb
+```
+
+Such a build refuses a repository on an engine it lacks, naming the engine, rather than opening it and reporting a repository with no branches. Convert everything first, with a build that has both engines, and check that `[metadata]` names only engines the build carries.
+
+`duckdb/bundled` in that command is the tabular engine, which indexes and queries data frames. It is vendored C++ that costs some ten CPU-minutes of a clean build, as much as RocksDB does, so a server that only stores and serves files can leave it out as well. Every data-frame endpoint then answers **HTTP 501** with a message saying the server was built without it; everything else is unaffected.
+
 ### Moving a repository between local storage and S3
 
 A repository moves between the local backend and the configured bucket over HTTP, with `kind` set to `"s3"` or `"local"`. The server refuses a kind missing from `backends`:
@@ -127,7 +171,11 @@ The server copies the repository's version files to the other backend while push
 
 ### Per-repo `.oxen/config.toml`
 
-Every field the server keeps in `<repo>/.oxen/config.toml` is written by the server: `min_version`, `vnode_size`, `storage`, `merkle_node_backend`, and `identity`. Hand-editing them corrupts the repo. The exception is `vnode_size`, which no command exposes, so editing the file is the only way to change it. Moving a repository to another namespace goes through `PATCH /{namespace}/{repo_name}/transfer` rather than through this file.
+Every field the server keeps in `<repo>/.oxen/config.toml` is written by the server: `min_version`, `vnode_size`, `storage`, `merkle_node_backend`, `key_value_backend`, and `identity`. Hand-editing them corrupts the repo. The exception is `vnode_size`, which no command exposes, so editing the file is the only way to change it. Moving a repository to another namespace goes through `PATCH /{namespace}/{repo_name}/transfer` rather than through this file.
+
+`key_value_backend` records which engine holds the repository's metadata stores — its branches, staged entries, workspace name index, merge conflicts, and commit-count cache. It is `rocksdb`, `lmdb`, or `redb`. `merkle_node_backend` records which engine holds its Merkle tree nodes, and is `lmdb` or `redb`.
+
+Each engine writes its own on-disk format, so no engine can read another's files, and editing either field converts nothing: the server refuses that repository with HTTP 400 rather than opening it and reporting a repository with no branches or an empty tree. [`oxen-server migrate-backend`](docs/migrations.md#move-a-server-onto-other-storage-engines) is what moves a repository to another engine, and it writes these fields itself once it has. A repository whose config predates `key_value_backend` is on `rocksdb`, and one predating `merkle_node_backend` is on `lmdb`.
 
 The same file format also carries remotes, subtree paths, clone depth, and workspaces. Those are the fields that make this file look user-facing, and they appear only in a *client* working tree's copy, never in a server-hosted repo.
 

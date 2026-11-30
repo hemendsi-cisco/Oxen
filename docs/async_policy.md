@@ -8,7 +8,7 @@ As Oxen is a rapidly developing pre-1.0 codebase, not all of the code adheres to
 
 ## Why we have a policy
 
-Oxen sits across an awkward IO boundary. Several of the libraries we use are async-only — most prominently the AWS SDK (used by the S3 version store) and HTTP server. Others are sync-only and will never have an async API — RocksDB, LMDB, and DuckDB are C/C++ libraries with their own internal threading and synchronous bindings. The local filesystem occupies a special middle ground: Tokio exposes `tokio::fs::*` with an async API, but on Linux and macOS this is internally implemented by dispatching each syscall to a thread pool. There is no true async filesystem IO on macOS, and even on Linux the only real path (io_uring) requires a runtime swap that would fragment the codebase.
+Oxen sits across an awkward IO boundary. Several of the libraries we use are async-only — most prominently the AWS SDK (used by the S3 version store) and HTTP server. Others are sync-only and will never have an async API — RocksDB, LMDB, and DuckDB are C/C++ libraries with their own internal threading and synchronous bindings, and redb is a pure-Rust embedded store with a blocking API. The local filesystem occupies a special middle ground: Tokio exposes `tokio::fs::*` with an async API, but on Linux and macOS this is internally implemented by dispatching each syscall to a thread pool. There is no true async filesystem IO on macOS, and even on Linux the only real path (io_uring) requires a runtime swap that would fragment the codebase.
 
 The naive "make everything async" approach has measurable costs:
 

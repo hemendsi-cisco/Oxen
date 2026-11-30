@@ -49,6 +49,14 @@ pub enum LmdbLayerError {
     #[error("LMDB write error: {0}")]
     Write(#[source] heed::Error),
 
+    /// Every store on this layer puts one database in an env, so an env holding any other number
+    /// was not written by it — or was created and never written.
+    #[error(
+        "Expected the LMDB environment to hold one database, found {}: {found:?}",
+        found.len()
+    )]
+    NotOneDatabase { found: Vec<String> },
+
     #[error("Could not open LMDB database {name:?}: {source}")]
     OpenDb {
         name: String,

@@ -276,7 +276,7 @@ pub fn mergeability(
 
     // Read all the staged entries
     let commit_progress_bar = ProgressBar::new_spinner();
-    let (dir_entries, _) = core::v_latest::status::read_staged_entries_with_staged_db_manager(
+    let (dir_entries, _) = core::v_latest::status::read_staged_entries(
         &workspace.workspace_repo,
         &commit_progress_bar,
     )?;

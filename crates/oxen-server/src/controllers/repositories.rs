@@ -149,6 +149,8 @@ pub async fn show(req: HttpRequest) -> actix_web::Result<HttpResponse, OxenHttpE
                 is_empty: branch_count == 0,
                 storage_kind: repository.storage_config().kind,
                 repo_uuid: repository.repo_uuid(),
+                key_value_backend: Some(repository.kv_backend()),
+                merkle_node_backend: Some(repository.merkle_node_backend()),
             },
             size,
             data_types,
@@ -436,7 +438,15 @@ async fn create_repo_response(
         }),
     };
 
-    match repositories::create(&app_data.path, data, identity, app_data.config.storage.s3()).await {
+    match repositories::create_with_backends(
+        &app_data.path,
+        data,
+        identity,
+        app_data.config.storage.s3(),
+        app_data.config.metadata.backends(),
+    )
+    .await
+    {
         Ok(repo) => {
             // The repository exists by this point, so a failed lookup only degrades the
             // response's latest_commit to None rather than failing the creation.
@@ -464,6 +474,8 @@ async fn create_repo_response(
                     min_version: Some("0.36.0".to_string()),
                     storage_kind: repo.storage_config().kind,
                     repo_uuid: repo.repo_uuid(),
+                    key_value_backend: Some(repo.kv_backend()),
+                    merkle_node_backend: Some(repo.merkle_node_backend()),
                 },
             }))
         }
@@ -675,6 +687,8 @@ pub async fn transfer_namespace(
             is_empty: repositories::is_empty(&repo).await?,
             storage_kind: repo.storage_config().kind,
             repo_uuid: repo.repo_uuid(),
+            key_value_backend: Some(repo.kv_backend()),
+            merkle_node_backend: Some(repo.merkle_node_backend()),
         },
     }))
 }
@@ -745,6 +759,8 @@ pub async fn rename(
             is_empty,
             storage_kind: repo.storage_config().kind,
             repo_uuid: repo.repo_uuid(),
+            key_value_backend: Some(repo.kv_backend()),
+            merkle_node_backend: Some(repo.merkle_node_backend()),
         },
     }))
 }

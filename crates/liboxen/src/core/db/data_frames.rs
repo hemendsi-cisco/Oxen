@@ -1,7 +1,9 @@
+use crate::core::db::data_frames::engine::TabularError;
 use crate::{error::OxenError, model::Schema};
 
 pub mod columns;
 pub mod df_db;
+pub mod engine;
 pub mod rows;
 mod weak_duck_cache;
 pub mod workspace_df_db;
@@ -115,7 +117,7 @@ pub enum DataFrameError {
     // #[error("Resource not found: {0}")]
     // ResourceNotFound(String),
     #[error("{0}")]
-    DuckDb(#[from] duckdb::Error),
+    Tabular(#[from] TabularError),
 
     #[error("{0}")]
     Arrow(#[from] arrow::error::ArrowError),
@@ -125,9 +127,6 @@ pub enum DataFrameError {
 
     #[error("Failed to parse SQL: {0}")]
     SqlParse(#[from] sqlparser::parser::ParserError),
-
-    #[error("{0}")]
-    RocksDb(#[from] rocksdb::Error),
 
     #[error("{0}")]
     SerdeJson(#[from] serde_json::error::Error),

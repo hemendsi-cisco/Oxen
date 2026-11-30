@@ -1,9 +1,8 @@
 use crate::config::UserConfig;
 use crate::constants;
-use crate::core::db;
+use crate::core::db::kv::backend;
 use crate::core::db::merkle_node::MerkleNodeDB;
-pub use crate::core::merge::entry_merge_conflict_db_reader::EntryMergeConflictDBReader;
-pub use crate::core::merge::node_merge_conflict_db_reader::NodeMergeConflictDBReader;
+use crate::core::merge::conflict_store::MergeConflictStore;
 use crate::core::merge::node_merge_conflict_reader::NodeMergeConflictReader;
 use crate::core::merge::{db_path, node_merge_conflict_writer, write_merge_heads};
 use crate::core::refs::with_ref_manager;
@@ -29,7 +28,6 @@ use crate::repositories::merge::MergeCommits;
 use crate::tasks;
 use crate::util;
 
-use rocksdb::DB;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str;
@@ -469,24 +467,11 @@ pub async fn merge_commit_into_base_on_branch(
 }
 
 pub fn has_file(repo: &LocalRepository, path: &Path) -> Result<bool, OxenError> {
-    let db_path = db_path(repo);
-    log::debug!("Merger::new() DB {db_path:?}");
-    let opts = db::key_val::opts::default();
-    let merge_db = DB::open(&opts, dunce::simplified(&db_path))?;
-
-    NodeMergeConflictDBReader::has_file(&merge_db, path)
+    MergeConflictStore::new(repo).has_file(path)
 }
 
 pub fn remove_conflict_path(repo: &LocalRepository, path: &Path) -> Result<(), OxenError> {
-    let db_path = db_path(repo);
-    log::debug!("Merger::new() DB {db_path:?}");
-    let opts = db::key_val::opts::default();
-    let merge_db = DB::open(&opts, dunce::simplified(&db_path))?;
-
-    let path_str = path.to_str().unwrap();
-    let key = path_str.as_bytes();
-    merge_db.delete(key)?;
-    Ok(())
+    MergeConflictStore::new(repo).remove(path)
 }
 
 /// Abandon an interrupted or in-conflict merge, restoring the working tree to HEAD, unstaging
@@ -559,7 +544,12 @@ pub async fn abort_merge(repo: &LocalRepository) -> Result<(), OxenError> {
         tokio::fs::remove_file(&orig_head_path).await?;
     }
     if conflict_db_path.exists() {
-        tokio::fs::remove_dir_all(&conflict_db_path).await?;
+        // Evicted on both sides of the removal: a handle opened while it runs would keep the old
+        // files open and answer for a directory that no longer exists.
+        backend::forget(&conflict_db_path);
+        let removed = tokio::fs::remove_dir_all(&conflict_db_path).await;
+        backend::forget(&conflict_db_path);
+        removed?;
     }
 
     println!("Merge aborted. HEAD is {}", head_commit.id);
@@ -1014,14 +1004,8 @@ Found {} conflicts, please resolve them before merging.
             };
             Ok(Some(commit))
         } else {
-            let db_path = db_path(repo);
-            log::debug!("Merger::new() DB {db_path:?}");
-            let opts = db::key_val::opts::default();
-            let merge_db = DB::open(&opts, dunce::simplified(&db_path))?;
-
             node_merge_conflict_writer::write_conflicts_to_disk(
                 repo,
-                &merge_db,
                 &merge_commits.merge,
                 &merge_commits.base,
                 &analysis.conflicts,

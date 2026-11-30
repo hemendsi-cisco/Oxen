@@ -1,113 +1,104 @@
-//! All RefManager methods are synchronous and acquire `parking_lot::RwLock` guards on
-//! `refs_db`. Do not introduce `.await` while holding a guard — `parking_lot` is not
-//! re-entrant or await-aware, and a held guard across an await will deadlock the runtime.
-//! Per-operation `spawn_blocking` callers are fine because the guard lifetime is bounded
-//! by the closure.
+//! The branch-name to commit-id store, written over the [`KvEngine`] seam.
+//!
+//! All RefManager methods are synchronous, and the engine's write bracket holds a lock for the
+//! length of a body. Do not introduce `.await` inside one — the lock is not re-entrant or
+//! await-aware, and holding it across an await will deadlock the runtime. Per-operation
+//! `spawn_blocking` callers are fine because the body's lifetime is bounded by the closure.
 
-use std::num::NonZeroUsize;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::str;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
-use parking_lot::RwLock;
-use rocksdb::{DB, IteratorMode};
+use bytesize::ByteSize;
 
 use crate::constants::{HEAD_FILE, REFS_DIR};
-use crate::core::db;
-use crate::core::db::weak_cache::WeakDbCache;
+use crate::core::db::kv::{KvBackend, KvEngine, KvEngineExt, LmdbConfig, backend, create_kv_store};
 use crate::error::OxenError;
 use crate::model::{Branch, Commit, LocalRepository};
 use crate::repositories;
 use crate::util;
 use crate::util::fs::AtomicFile;
 
-// How many repositories keep their refs database open after their last caller drops it. Each
-// warm handle holds its database's block reservation, so this bounds what the registry ties up.
-const WARM_REFS_DBS: NonZeroUsize = NonZeroUsize::new(64).unwrap();
+/// What LMDB fixes when it opens the refs store. One entry per branch, so the map is sized for
+/// an index rather than for bulk data.
+struct RefsLmdb;
 
-// Registry of open refs DB handles, keyed by `.oxen/refs` dir. An in-use handle is never
-// evicted, so the shared-Arc invariant that compound read-modify-write sequences
-// (e.g. `create_branch`'s "check exists, then put") rely on holds unconditionally.
-static REFS_DBS: LazyLock<WeakDbCache<RwLock<DB>>> =
-    LazyLock::new(|| WeakDbCache::new(WARM_REFS_DBS));
+impl LmdbConfig for RefsLmdb {
+    const MAP_SIZE: ByteSize = ByteSize::gib(1);
+    const DB_NAME: &'static str = "refs";
+}
+
+/// This repository's refs store. Opening is deferred to the first read or write, and every
+/// concurrent caller for one directory shares a handle.
+pub(crate) fn refs_store(repository_path: &Path, backend: KvBackend) -> Arc<dyn KvEngine> {
+    refs_store_at(&refs_dir(repository_path), backend)
+}
+
+/// The refs store at `dir` on `backend`, for a migration naming both.
+pub(crate) fn refs_store_at(dir: &Path, backend: KvBackend) -> Arc<dyn KvEngine> {
+    create_kv_store::<RefsLmdb>(dir, backend)
+}
+
+/// The directory holding this repository's refs.
+pub(crate) fn refs_dir(repository_path: &Path) -> PathBuf {
+    util::fs::oxen_hidden_dir(repository_path).join(REFS_DIR)
+}
 
 /// Drops this repository's registry entry and its warm handle. A handle a caller still holds
 /// stays open and closes on its last drop.
 pub fn remove_from_cache(repository_path: impl AsRef<Path>) -> Result<(), OxenError> {
     let refs_dir = util::fs::oxen_hidden_dir(repository_path).join(REFS_DIR);
-    REFS_DBS.forget(&refs_dir);
+    backend::forget(&refs_dir);
     Ok(())
 }
 
 /// Drops the registry entries and warm handles under `repository_path`, with the same effect on
 /// open handles as [`remove_from_cache`].
 pub fn remove_from_cache_with_children(repository_path: impl AsRef<Path>) -> Result<(), OxenError> {
-    REFS_DBS.forget_prefix(repository_path.as_ref());
+    backend::forget_prefix(repository_path.as_ref());
     Ok(())
 }
 
 pub struct RefManager {
-    refs_db: Arc<RwLock<DB>>,
+    refs: Arc<dyn KvEngine>,
     head_file: PathBuf,
     repository: LocalRepository,
 }
 
 /// Runs `operation` against a [`RefManager`] for `repository`.
 ///
-/// Every concurrent caller for the same repo receives the same shared `Arc<RwLock<DB>>` for as
-/// long as at least one `with_ref_manager` scope stays alive. A caller whose repo is mid-open
-/// waits for that open; callers for other repos do not.
+/// Every concurrent caller for the same repo shares one underlying store handle, which is what
+/// makes the read-modify-write bodies below free of races. A caller whose repo is mid-open waits
+/// for that open; callers for other repos do not.
 pub fn with_ref_manager<F, T>(repository: &LocalRepository, operation: F) -> Result<T, OxenError>
 where
     F: FnOnce(&RefManager) -> Result<T, OxenError>,
 {
     let hidden = util::fs::oxen_hidden_dir(&repository.path);
-    let refs_dir = hidden.join(REFS_DIR);
-    let refs_db = open_refs_db(&refs_dir)?;
     let manager = RefManager {
-        refs_db,
+        refs: refs_store(&repository.path, repository.kv_backend()),
         head_file: hidden.join(HEAD_FILE),
         repository: repository.clone(),
     };
     operation(&manager)
 }
 
-/// Return the shared refs-DB handle for `refs_dir`, opening it when no live handle exists.
-/// A cache hit does no filesystem work.
-fn open_refs_db(refs_dir: &Path) -> Result<Arc<RwLock<DB>>, OxenError> {
-    REFS_DBS.get_or_open(refs_dir, || {
-        util::fs::create_dir_all(refs_dir)?;
-        let opts = db::key_val::opts::default();
-        db::open_with_lock_retry(|| DB::open(&opts, dunce::simplified(refs_dir)))
-            .map(RwLock::new)
-            .map_err(|err| refs_db_open_failed(refs_dir, err))
-    })
-}
-
-fn refs_db_open_failed(refs_dir: &Path, source: rocksdb::Error) -> OxenError {
-    log::error!("Failed to open refs database at {refs_dir:?}: {source}");
-    OxenError::RefsDbOpenFailed {
-        path: refs_dir.to_path_buf(),
-        source,
-    }
-}
-
 impl RefManager {
     // Read operations (from RefReader)
 
     pub fn has_branch(&self, name: &str) -> bool {
-        let db = self.refs_db.read();
-        matches!(db.get(name.as_bytes()), Ok(Some(_)))
+        matches!(self.refs.contains(name.as_bytes()), Ok(true))
     }
 
     /// Whether the repo has no branches, reading only the first ref.
     pub fn is_empty(&self) -> Result<bool, OxenError> {
-        let db = self.refs_db.read();
-        Ok(db
-            .iterator(IteratorMode::Start)
-            .next()
-            .transpose()?
-            .is_none())
+        let mut empty = true;
+        self.refs.scan(&mut |_, _| {
+            empty = false;
+            Ok(ControlFlow::Break(()))
+        })?;
+        Ok(empty)
     }
 
     pub fn get_current_branch(&self) -> Result<Option<Branch>, OxenError> {
@@ -128,8 +119,7 @@ impl RefManager {
     }
 
     pub fn get_commit_id_for_branch(&self, name: &str) -> Result<Option<String>, OxenError> {
-        let db = self.refs_db.read();
-        match db.get(name.as_bytes())? {
+        match self.refs.get(name.as_bytes())? {
             Some(value) => Ok(Some(String::from(str::from_utf8(&value)?))),
             None => Ok(None),
         }
@@ -164,27 +154,35 @@ impl RefManager {
     /// Prefer this over `list_branches().len()`: that allocates a name and a commit id per branch
     /// only to drop them.
     pub fn count_branches(&self) -> Result<usize, OxenError> {
-        let db = self.refs_db.read();
         let mut count = 0;
-        // Counted in a loop rather than with `Iterator::count` so a read failure surfaces instead
-        // of being tallied as a branch.
-        for item in db.iterator(IteratorMode::Start) {
-            item?;
+        self.refs.scan(&mut |_, _| {
             count += 1;
-        }
+            Ok(ControlFlow::Continue(()))
+        })?;
         Ok(count)
     }
 
     pub fn list_branches(&self) -> Result<Vec<Branch>, OxenError> {
-        let db = self.refs_db.read();
         let mut branches = vec![];
-        for item in db.iterator(IteratorMode::Start) {
-            let (key, value) = item?;
-            branches.push(Branch {
-                name: str::from_utf8(&key)?.to_string(),
-                commit_id: str::from_utf8(&value)?.to_string(),
-            });
-        }
+        let mut decoded = Ok(());
+        self.refs.scan(&mut |key, value| {
+            match (str::from_utf8(key), str::from_utf8(value)) {
+                (Ok(name), Ok(commit_id)) => {
+                    branches.push(Branch {
+                        name: name.to_string(),
+                        commit_id: commit_id.to_string(),
+                    });
+                    Ok(ControlFlow::Continue(()))
+                }
+                // The key encoding is this store's own, so a non-UTF-8 ref is corruption rather
+                // than something a caller passed in. Carry it out and stop the scan.
+                (Err(err), _) | (_, Err(err)) => {
+                    decoded = Err(OxenError::from(err));
+                    Ok(ControlFlow::Break(()))
+                }
+            }
+        })?;
+        decoded?;
         Ok(branches)
     }
 
@@ -229,14 +227,15 @@ impl RefManager {
             return Err(OxenError::InvalidBranchName(name.to_string()));
         }
 
-        let db = self.refs_db.write();
-        if db.get(name.as_bytes())?.is_some() {
-            return Err(OxenError::BranchAlreadyExists(name.to_string()));
-        }
-        db.put(name.as_bytes(), commit_id.as_bytes())?;
-        Ok(Branch {
-            name: name.to_string(),
-            commit_id: commit_id.to_string(),
+        self.refs.with_txn(|txn| {
+            if txn.get(name.as_bytes())?.is_some() {
+                return Err(OxenError::BranchAlreadyExists(name.to_string()));
+            }
+            txn.put(name.as_bytes(), commit_id.as_bytes())?;
+            Ok(Branch {
+                name: name.to_string(),
+                commit_id: commit_id.to_string(),
+            })
         })
     }
 
@@ -264,28 +263,30 @@ impl RefManager {
         if self.is_invalid_branch_name(new_name) {
             return Err(OxenError::InvalidBranchName(new_name.to_string()));
         }
-        let db = self.refs_db.write();
-        if db.get(new_name.as_bytes())?.is_some() {
-            return Err(OxenError::BranchAlreadyExists(new_name.to_string()));
-        }
-        let Some(old_id) = db.get(old_name.as_bytes())? else {
-            return Err(OxenError::local_branch_not_found(old_name));
-        };
-        db.delete(old_name.as_bytes())?;
-        db.put(new_name.as_bytes(), &old_id)?;
-        Ok(())
+        self.refs.with_txn(|txn| {
+            if txn.get(new_name.as_bytes())?.is_some() {
+                return Err(OxenError::BranchAlreadyExists(new_name.to_string()));
+            }
+            let Some(old_id) = txn.get(old_name.as_bytes())? else {
+                return Err(OxenError::local_branch_not_found(old_name));
+            };
+            txn.delete(old_name.as_bytes())?;
+            txn.put(new_name.as_bytes(), &old_id)?;
+            Ok(())
+        })
     }
 
     pub fn delete_branch(&self, name: &str) -> Result<Branch, OxenError> {
-        let db = self.refs_db.write();
-        let Some(value) = db.get(name.as_bytes())? else {
-            return Err(OxenError::local_branch_not_found(name));
-        };
-        let commit_id = str::from_utf8(&value)?.to_string();
-        db.delete(name.as_bytes())?;
-        Ok(Branch {
-            name: name.to_string(),
-            commit_id,
+        self.refs.with_txn(|txn| {
+            let Some(value) = txn.get(name.as_bytes())? else {
+                return Err(OxenError::local_branch_not_found(name));
+            };
+            let commit_id = str::from_utf8(&value)?.to_string();
+            txn.delete(name.as_bytes())?;
+            Ok(Branch {
+                name: name.to_string(),
+                commit_id,
+            })
         })
     }
 
@@ -294,8 +295,8 @@ impl RefManager {
         name: impl AsRef<str>,
         commit_id: impl AsRef<str>,
     ) -> Result<(), OxenError> {
-        let db = self.refs_db.write();
-        db.put(name.as_ref().as_bytes(), commit_id.as_ref().as_bytes())?;
+        self.refs
+            .put(name.as_ref().as_bytes(), commit_id.as_ref().as_bytes())?;
         Ok(())
     }
 
@@ -309,21 +310,22 @@ impl RefManager {
         expected_old: Option<&str>,
         new_commit_id: &str,
     ) -> Result<(), OxenError> {
-        let db = self.refs_db.write();
-        let actual_bytes = db.get(branch.as_bytes())?;
-        let actual = match &actual_bytes {
-            Some(bytes) => Some(str::from_utf8(bytes)?),
-            None => None,
-        };
-        if actual != expected_old {
-            return Err(OxenError::BranchHeadMismatch {
-                branch: branch.to_string(),
-                expected: expected_old.map(str::to_string),
-                actual: actual.map(str::to_string),
-            });
-        }
-        db.put(branch.as_bytes(), new_commit_id.as_bytes())?;
-        Ok(())
+        self.refs.with_txn(|txn| {
+            let actual_bytes = txn.get(branch.as_bytes())?;
+            let actual = match &actual_bytes {
+                Some(bytes) => Some(str::from_utf8(bytes)?),
+                None => None,
+            };
+            if actual != expected_old {
+                return Err(OxenError::BranchHeadMismatch {
+                    branch: branch.to_string(),
+                    expected: expected_old.map(str::to_string),
+                    actual: actual.map(str::to_string),
+                });
+            }
+            txn.put(branch.as_bytes(), new_commit_id.as_bytes())?;
+            Ok(())
+        })
     }
 
     pub fn set_head_commit_id(&self, commit_id: &str) -> Result<(), OxenError> {

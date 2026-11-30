@@ -85,6 +85,7 @@ pub mod config;
 pub mod constants;
 pub mod core;
 pub mod error;
+#[cfg(feature = "lmdb")]
 pub mod lmdb;
 pub mod migrations;
 pub mod model;

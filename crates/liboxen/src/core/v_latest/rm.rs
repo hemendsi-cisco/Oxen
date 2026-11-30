@@ -1,4 +1,3 @@
-use crate::core::db;
 use crate::error::OxenError;
 use crate::model::LocalRepository;
 use crate::model::MerkleHash;
@@ -12,18 +11,19 @@ use crate::model::merkle_tree::node::FileNode;
 use crate::view::ErrorFileInfo;
 use indicatif::ProgressBar;
 use indicatif::ProgressStyle;
-use rocksdb::{IteratorMode, WriteBatch};
 use tokio::time::Duration;
 
+use crate::core::db::kv::{KvEngine, KvEngineExt};
 use crate::core::staged::get_staged_db_manager;
-use crate::core::staged::staged_db_manager::staged_entries_under;
+use crate::core::staged::staged_db_manager::{
+    remove_staged_recursively, staged_entries_under, staged_store,
+};
 use crate::core::v_latest::add::CumulativeStats;
 use crate::core::v_latest::add::add_file_node_and_parent_dir;
 use crate::model::merkle_tree::node::EMerkleTreeNode;
 use crate::model::merkle_tree::node::MerkleTreeNode;
 use crate::model::merkle_tree::node::StagedMerkleTreeNode;
 
-use crate::constants::STAGED_DIR;
 use crate::model::Commit;
 use crate::model::StagedEntryStatus;
 
@@ -37,9 +37,6 @@ use std::collections::hash_map::Entry;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::str;
-
-use rocksdb::DB;
 
 use std::sync::Arc;
 
@@ -52,9 +49,7 @@ pub async fn rm(
     repo: &LocalRepository,
     opts: &RmOpts,
 ) -> Result<(), OxenError> {
-    let db_opts = db::key_val::opts::default();
-    let db_path = util::fs::oxen_hidden_dir(&repo.path).join(STAGED_DIR);
-    let staged_db: DB = DB::open(&db_opts, dunce::simplified(&db_path))?;
+    let staged_db = staged_store(&repo.path, repo.kv_backend());
 
     let mut targets = paths.clone();
     targets.extend(
@@ -65,9 +60,16 @@ pub async fn rm(
     );
 
     let start = std::time::Instant::now();
-    let removals = look_up_removals(&targets, paths, glob_matches, repo, opts, &staged_db)?;
-    refuse_lost_changes(repo, &removals.paths(), opts, &staged_db).await?;
-    let total = apply_removals(repo, removals, opts, &staged_db)?;
+    let removals = look_up_removals(
+        &targets,
+        paths,
+        glob_matches,
+        repo,
+        opts,
+        staged_db.as_ref(),
+    )?;
+    refuse_lost_changes(repo, &removals.paths(), opts, staged_db.as_ref()).await?;
+    let total = apply_removals(repo, removals, opts, staged_db.as_ref())?;
 
     // Stop the timer, and round the duration to the nearest second
     let duration = Duration::from_millis(start.elapsed().as_millis() as u64);
@@ -87,7 +89,7 @@ pub async fn rm(
 pub(crate) fn stage_removal_of_deleted_paths(
     paths: &HashSet<PathBuf>,
     repo: &LocalRepository,
-    staged_db: &DB,
+    staged_db: &dyn KvEngine,
 ) -> Result<CumulativeStats, OxenError> {
     let Some(head_commit) = repositories::commits::head_commit_maybe(repo)? else {
         return Err(OxenError::basic_str("Error: head commit not found"));
@@ -123,50 +125,6 @@ pub(crate) fn stage_removal_of_deleted_paths(
 }
 
 // We have the inner function here so we can open the staged db once
-fn remove_staged_recursively_inner(
-    repo: &LocalRepository,
-    paths: &HashSet<PathBuf>,
-    staged_db: &DB,
-) -> Result<(), OxenError> {
-    // Iterate over staged_db and check if the path starts with the given path
-    let iter = staged_db.iterator(IteratorMode::Start);
-    for item in iter {
-        match item {
-            Ok((key, _)) => match str::from_utf8(&key) {
-                Ok(key) => {
-                    log::debug!("considering key: {key:?}");
-                    for path in paths {
-                        let path = util::fs::path_relative_to_dir(path, &repo.path)?;
-                        let db_path = PathBuf::from(key);
-                        log::debug!("considering rm db_path: {db_path:?} for path: {path:?}");
-                        if db_path.starts_with(&path) && path != Path::new("") {
-                            let mut parent = db_path.parent().unwrap_or(Path::new(""));
-                            remove_staged_entry(&db_path, staged_db)?;
-                            while parent != Path::new("") {
-                                log::debug!("maybe cleaning up empty dir: {parent:?}");
-                                cleanup_empty_dirs(parent, staged_db)?;
-                                parent = parent.parent().unwrap_or(Path::new(""));
-                                if parent == Path::new("") {
-                                    cleanup_empty_dirs(parent, staged_db)?;
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {
-                    return Err(OxenError::basic_str("Could not read utf8 val..."));
-                }
-            },
-            _ => {
-                return Err(OxenError::basic_str(
-                    "Could not read iterate over db values",
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
 async fn first_modified_file(
     repo: &LocalRepository,
     paths: &HashSet<PathBuf>,
@@ -185,46 +143,11 @@ async fn first_modified_file(
         .find(|path| paths.iter().any(|p| path.starts_with(p))))
 }
 
-// Removes an empty directory from the staged db
-fn cleanup_empty_dirs(path: &Path, staged_db: &DB) -> Result<(), OxenError> {
-    let iter = staged_db.iterator(IteratorMode::Start);
-    let mut total = 0;
-    for item in iter {
-        match item {
-            Ok((key, _)) => match str::from_utf8(&key) {
-                Ok(key) => {
-                    log::debug!("considering key: {key:?}");
-                    let db_path = PathBuf::from(key);
-                    if db_path.starts_with(path) && path != db_path {
-                        total += 1;
-                    }
-                }
-                _ => {
-                    return Err(OxenError::basic_str(
-                        "Could not read iterate over db values",
-                    ));
-                }
-            },
-            _ => {
-                return Err(OxenError::basic_str(
-                    "Could not read iterate over db values",
-                ));
-            }
-        }
-    }
-    log::debug!("total sub paths for dir {path:?}: {total}");
-    if total == 0 {
-        log::debug!("removing empty dir: {path:?}");
-        staged_db.delete(path.to_str().unwrap())?;
-    }
-    Ok(())
-}
-
 fn remove_staged_inner(
     repo: &LocalRepository,
     paths: &HashSet<PathBuf>,
     rm_opts: &RmOpts,
-    staged_db: &DB,
+    staged_db: &dyn KvEngine,
 ) -> Result<(), OxenError> {
     log::debug!("remove_staged paths {paths:?}");
     for path in paths {
@@ -247,10 +170,8 @@ pub fn remove_staged(
     paths: &HashSet<PathBuf>,
     rm_opts: &RmOpts,
 ) -> Result<(), OxenError> {
-    let opts = db::key_val::opts::default();
-    let db_path = util::fs::oxen_hidden_dir(&repo.path).join(STAGED_DIR);
-    let staged_db: DB = DB::open(&opts, dunce::simplified(&db_path))?;
-    remove_staged_inner(repo, paths, rm_opts, &staged_db)
+    let staged_db = staged_store(&repo.path, repo.kv_backend());
+    remove_staged_inner(repo, paths, rm_opts, staged_db.as_ref())
 }
 
 /// Whether the removal of the committed `node` at `path` is staged: for a directory, the removal of
@@ -258,7 +179,7 @@ pub fn remove_staged(
 fn is_removal_staged(
     path: &Path,
     node: &MerkleTreeNode,
-    staged_db: &DB,
+    staged_db: &dyn KvEngine,
 ) -> Result<bool, OxenError> {
     match &node.node {
         EMerkleTreeNode::File(_) => Ok(get_staged_entry(path, staged_db)?
@@ -283,7 +204,7 @@ async fn refuse_lost_changes(
     repo: &LocalRepository,
     paths: &HashSet<PathBuf>,
     opts: &RmOpts,
-    staged_db: &DB,
+    staged_db: &dyn KvEngine,
 ) -> Result<(), OxenError> {
     if opts.force {
         return Ok(());
@@ -322,18 +243,17 @@ async fn refuse_lost_changes(
 
 fn get_staged_entry(
     path: &Path,
-    staged_db: &DB,
+    staged_db: &dyn KvEngine,
 ) -> Result<Option<StagedMerkleTreeNode>, OxenError> {
-    let path_str = path.to_str().unwrap();
-    let Some(value) = staged_db.get(path_str)? else {
+    let Some(value) = staged_db.get(path.to_string_lossy().as_bytes())? else {
         return Ok(None);
     };
     Ok(Some(rmp_serde::from_slice(&value)?))
 }
 
-fn remove_staged_entry(path: &Path, staged_db: &DB) -> Result<(), OxenError> {
+fn remove_staged_entry(path: &Path, staged_db: &dyn KvEngine) -> Result<(), OxenError> {
     log::debug!("remove_staged path: {path:?} from staged db {staged_db:?}");
-    staged_db.delete(path.to_str().unwrap())?;
+    staged_db.delete(path.to_string_lossy().as_bytes())?;
     Ok(())
 }
 
@@ -341,7 +261,7 @@ fn remove_file_inner(
     repo: &LocalRepository,
     path: &Path,
     file_node: &FileNode,
-    staged_db: &DB,
+    staged_db: &dyn KvEngine,
 ) -> Result<CumulativeStats, OxenError> {
     let path = util::fs::path_relative_to_dir(path, &repo.path)?;
     log::debug!("remove_file path is {path:?}");
@@ -380,11 +300,9 @@ pub fn remove_file(
     path: &Path,
     file_node: &FileNode,
 ) -> Result<CumulativeStats, OxenError> {
-    let opts = db::key_val::opts::default();
-    let db_path = util::fs::oxen_hidden_dir(&repo.path).join(STAGED_DIR);
-    let staged_db: DB = DB::open(&opts, dunce::simplified(&db_path))?;
+    let staged_db = staged_store(&repo.path, repo.kv_backend());
 
-    remove_file_inner(repo, path, file_node, &staged_db)
+    remove_file_inner(repo, path, file_node, staged_db.as_ref())
 }
 
 pub fn remove_file_with_db_manager(
@@ -502,7 +420,7 @@ pub fn remove_dir_with_db_manager(
 fn process_remove_file_and_parents(
     repo: &LocalRepository,
     path: &Path,
-    staged_db: &DB,
+    staged_db: &dyn KvEngine,
     file_node: &FileNode,
 ) -> Result<Option<StagedMerkleTreeNode>, OxenError> {
     let repo_path = repo.path.clone();
@@ -526,7 +444,7 @@ fn process_remove_file_and_parents(
         .unwrap();
 
     let node_path = path.to_str().unwrap();
-    staged_db.put(node_path, &buf).unwrap();
+    staged_db.put(node_path.as_bytes(), &buf)?;
 
     // Add all the parent dirs to the staged db
     let mut parent_path = path.to_path_buf();
@@ -544,7 +462,7 @@ fn process_remove_file_and_parents(
         log::debug!("writing dir to staged db: {dir_entry}");
         let mut buf = Vec::new();
         dir_entry.serialize(&mut Serializer::new(&mut buf)).unwrap();
-        staged_db.put(relative_path_str, &buf).unwrap();
+        staged_db.put(relative_path_str.as_bytes(), &buf)?;
 
         if relative_path == Path::new("") {
             break;
@@ -576,7 +494,7 @@ fn look_up_removals(
     glob_matches: &[(PathBuf, HashSet<PathBuf>)],
     repo: &LocalRepository,
     opts: &RmOpts,
-    staged_db: &DB,
+    staged_db: &dyn KvEngine,
 ) -> Result<Removals, OxenError> {
     let (head_commit, dir_hashes) = match repositories::commits::head_commit_maybe(repo)? {
         Some(head_commit) => {
@@ -668,12 +586,12 @@ fn apply_removals(
     repo: &LocalRepository,
     removals: Removals,
     opts: &RmOpts,
-    staged_db: &DB,
+    staged_db: &dyn KvEngine,
 ) -> Result<CumulativeStats, OxenError> {
     let mut total = CumulativeStats::default();
     let uncommitted = &removals.uncommitted;
     if !uncommitted.is_empty() && opts.recursive {
-        remove_staged_recursively_inner(repo, uncommitted, staged_db)?;
+        remove_staged_recursively(staged_db, repo, uncommitted)?;
     } else if !uncommitted.is_empty() {
         remove_staged_inner(repo, uncommitted, opts, staged_db)?;
     }
@@ -700,7 +618,7 @@ fn stage_committed_removals(
     dir_hashes: &HashMap<PathBuf, MerkleHash>,
     committed: Vec<(PathBuf, MerkleTreeNode)>,
     keep_working_copy: bool,
-    staged_db: &DB,
+    staged_db: &dyn KvEngine,
 ) -> Result<CumulativeStats, OxenError> {
     let mut total = CumulativeStats::default();
     for (path, node) in committed {
@@ -806,10 +724,10 @@ impl DirRemoval {
     }
 }
 
-pub fn process_remove_file(
+pub(crate) fn process_remove_file(
     path: &Path,
     file_node: &FileNode,
-    staged_db: &DB,
+    staged_db: &dyn KvEngine,
 ) -> Result<Option<StagedMerkleTreeNode>, OxenError> {
     let mut update_node = file_node.clone();
     update_node.set_name(&path.to_string_lossy());
@@ -829,7 +747,7 @@ pub fn process_remove_file(
         .unwrap();
 
     let relative_path_str = path.to_str().unwrap();
-    staged_db.put(relative_path_str, &buf).unwrap();
+    staged_db.put(relative_path_str.as_bytes(), &buf)?;
 
     Ok(Some(staged_entry))
 }
@@ -839,7 +757,7 @@ fn remove_dir_inner(
     commit: &Commit,
     path: &Path,
     dir_hashes: Option<&HashMap<PathBuf, MerkleHash>>,
-    staged_db: &DB,
+    staged_db: &dyn KvEngine,
 ) -> Result<DirRemoval, OxenError> {
     let dir_node =
         match CommitMerkleTree::dir_with_children_recursive(repo, commit, path, dir_hashes)? {
@@ -852,11 +770,12 @@ fn remove_dir_inner(
 
     // Drop everything staged under the directory, so files added since HEAD unstage
     let unstaged = staged_entries_under(path, staged_db)?;
-    let mut batch = WriteBatch::default();
-    for (entry_path, _) in &unstaged {
-        batch.delete(entry_path.to_string_lossy().as_bytes());
-    }
-    staged_db.write(batch)?;
+    staged_db.with_batch(|batch| {
+        for (entry_path, _) in &unstaged {
+            batch.delete(entry_path.to_string_lossy().as_bytes());
+        }
+        Ok::<_, OxenError>(())
+    })?;
 
     Ok(DirRemoval {
         path: path.to_path_buf(),
@@ -871,11 +790,9 @@ pub fn remove_dir(
     commit: &Commit,
     path: &Path,
 ) -> Result<CumulativeStats, OxenError> {
-    let opts = db::key_val::opts::default();
-    let db_path = util::fs::oxen_hidden_dir(&repo.path).join(STAGED_DIR);
-    let staged_db: DB = DB::open(&opts, dunce::simplified(&db_path))?;
+    let staged_db = staged_store(&repo.path, repo.kv_backend());
 
-    Ok(remove_dir_inner(repo, commit, path, None, &staged_db)?.stats)
+    Ok(remove_dir_inner(repo, commit, path, None, staged_db.as_ref())?.stats)
 }
 
 // Stage dir and all its children for removal
@@ -883,7 +800,7 @@ fn process_remove_dir(
     repo: &LocalRepository,
     path: &Path,
     dir_node: &MerkleTreeNode,
-    staged_db: &DB,
+    staged_db: &dyn KvEngine,
 ) -> Result<CumulativeStats, OxenError> {
     log::debug!("Process Remove Dir");
 
@@ -924,7 +841,7 @@ fn process_remove_dir(
         log::debug!("writing dir to staged db: {dir_entry}");
         let mut buf = Vec::new();
         dir_entry.serialize(&mut Serializer::new(&mut buf)).unwrap();
-        staged_db.put(relative_path_str, &buf).unwrap();
+        staged_db.put(relative_path_str.as_bytes(), &buf)?;
 
         if relative_path == Path::new("") {
             break;
@@ -944,7 +861,7 @@ fn r_process_remove_dir(
     _repo: &LocalRepository,
     path: &Path,
     node: &MerkleTreeNode,
-    staged_db: &DB,
+    staged_db: &dyn KvEngine,
 ) -> Result<CumulativeStats, OxenError> {
     let mut total = CumulativeStats::default();
 
@@ -1023,7 +940,7 @@ fn r_process_remove_dir(
                 .unwrap();
 
             let relative_path_str = path.to_str().unwrap();
-            staged_db.put(relative_path_str, &buf).unwrap();
+            staged_db.put(relative_path_str.as_bytes(), &buf)?;
         }
 
         // if node is a VNode, do nothing

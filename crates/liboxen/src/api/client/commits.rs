@@ -1,5 +1,7 @@
 use crate::api::client;
 use crate::constants::{DEFAULT_PAGE_NUM, DIR_HASHES_DIR, DIRS_DIR, HISTORY_DIR};
+use crate::core::db::dir_hashes::dir_hashes_store;
+use crate::view::{CommitDirHashes, CommitsDirHashes, CommitsDirHashesResponse};
 
 use crate::error::OxenError;
 use crate::model::commit::CommitWithBranchName;
@@ -494,11 +496,94 @@ pub async fn post_commits_to_server(
     Ok(())
 }
 
+/// Sends `commits`' dir hashes to the server.
+///
+/// Carries the hashes themselves, so the two ends need not store them on the same engine.
+/// Batched to keep each request under [`constants::DIR_HASHES_BATCH_SIZE`]; a single commit
+/// larger than that goes in a request of its own, which the server's larger limit leaves room
+/// for.
+pub async fn post_dir_hashes_to_server(
+    local_repo: &LocalRepository,
+    remote_repo: &RemoteRepository,
+    commits: &[Commit],
+) -> Result<(), OxenError> {
+    let uri = "/commits/dir_hashes";
+    let url = api::endpoint::url_from_repo(remote_repo, uri)?;
+    let client = client::new_for_url(&url)?;
+
+    let mut batch: Vec<CommitDirHashes> = Vec::new();
+    let mut batch_size = 0;
+    for commit in commits {
+        let dir_hashes = dir_hashes_store::to_wire(local_repo, &commit.id)?;
+        // Each entry is a path and a hex hash, so its serialized size tracks the key and value
+        // lengths closely enough to batch on without serializing twice.
+        let size: usize = dir_hashes
+            .dir_hashes
+            .keys()
+            .map(|path| path.len() + 2 * size_of::<MerkleHash>() + 8)
+            .sum();
+        if !batch.is_empty() && batch_size + size > constants::DIR_HASHES_BATCH_SIZE {
+            post_dir_hashes_batch(&client, &url, std::mem::take(&mut batch)).await?;
+            batch_size = 0;
+        }
+        batch.push(dir_hashes);
+        batch_size += size;
+    }
+    if !batch.is_empty() {
+        post_dir_hashes_batch(&client, &url, batch).await?;
+    }
+    Ok(())
+}
+
+async fn post_dir_hashes_batch(
+    client: &reqwest::Client,
+    url: &str,
+    commits: Vec<CommitDirHashes>,
+) -> Result<(), OxenError> {
+    let response = client
+        .post(url)
+        .json(&CommitsDirHashes { commits })
+        .send()
+        .await?;
+    let body = client::parse_json_body(url, response).await?;
+    serde_json::from_str::<StatusMessage>(&body).map_err(|err| {
+        OxenError::basic_str(format!("post_dir_hashes_to_server error: {err}\n{body}"))
+    })?;
+    Ok(())
+}
+
+/// The dir hashes of every commit in `base_commit_id..head_commit_id`, or of every commit from
+/// `base_commit_id` back to the first when `head_commit_id` is `None`.
+pub async fn download_dir_hashes(
+    local_repo: &LocalRepository,
+    remote_repo: &RemoteRepository,
+    base_commit_id: &str,
+    head_commit_id: Option<&str>,
+) -> Result<(), OxenError> {
+    let range = match head_commit_id {
+        Some(head) => format!("{base_commit_id}..{head}"),
+        None => base_commit_id.to_string(),
+    };
+    let uri = format!("/commits/{range}/dir_hashes");
+    let url = api::endpoint::url_from_repo(remote_repo, &uri)?;
+    let client = client::new_for_url(&url)?;
+    let response = client.get(&url).send().await?;
+    let body = client::parse_json_body(&url, response).await?;
+    let received: CommitsDirHashesResponse = serde_json::from_str(&body)
+        .map_err(|err| OxenError::basic_str(format!("download_dir_hashes error: {err}")))?;
+
+    for commit in &received.commits {
+        dir_hashes_store::from_wire(local_repo, commit)?;
+    }
+    Ok(())
+}
+
 pub async fn post_commits_dir_hashes_to_server(
     local_repo: &LocalRepository,
     remote_repo: &RemoteRepository,
     commits: &Vec<Commit>,
 ) -> Result<(), OxenError> {
+    dir_hashes_store::check_transferable(local_repo)?;
     let enc = GzEncoder::new(Vec::new(), Compression::default());
     let mut tar = tar::Builder::new(enc);
 

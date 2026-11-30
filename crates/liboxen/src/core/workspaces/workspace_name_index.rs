@@ -1,51 +1,25 @@
-use std::num::NonZeroUsize;
+use crate::core::db::kv::KvBackend;
 use std::path::{Path, PathBuf};
 use std::str::{self, Utf8Error};
-use std::sync::{Arc, LazyLock};
-
-use parking_lot::RwLock;
-use rocksdb::{DB, IteratorMode};
+use std::sync::Arc;
 
 use crate::constants::{OXEN_HIDDEN_DIR, WORKSPACE_NAME_INDEX_DIR, WORKSPACES_DIR};
-use crate::core::db;
-use crate::core::db::weak_cache::WeakDbCache;
+use bytesize::ByteSize;
+
+use crate::core::db::kv::{KvEngine, KvEngineExt, KvError, LmdbConfig, backend, create_kv_store};
 use crate::error::OxenError;
 use crate::model::workspace::WorkspaceConfig;
 use crate::model::{LocalRepository, Workspace};
 use crate::util;
 
-// How many repositories keep their workspace name index open after their last caller drops it.
-const WARM_NAME_INDEX_DBS: NonZeroUsize = NonZeroUsize::new(64).unwrap();
-
-// Registry of open name index handles, keyed by index dir. An in-use handle is never evicted, so
-// the shared-Arc invariant `put_if_absent` relies on for atomicity holds unconditionally. The
-// inner `RwLock<DB>` serializes compound read-modify-write sequences, and its guard must never be
-// held across `.await`.
-static NAME_INDEX_DBS: LazyLock<WeakDbCache<RwLock<DB>>> =
-    LazyLock::new(|| WeakDbCache::new(WARM_NAME_INDEX_DBS));
-
 #[derive(Debug, thiserror::Error)]
 pub enum WsError {
-    #[error("Error looking up workspace name '{0}': {1}")]
-    LookupErr(String, rocksdb::Error),
+    /// A failure from the key-value engine backing the index.
+    #[error(transparent)]
+    Kv(#[from] KvError),
 
     #[error("Key {0} mapped to non-UTF-8 value. Error: {1}")]
     NonUtf8Key(String, Utf8Error),
-
-    #[error("Failed to create workspace name index directory: {0}")]
-    CreateDirErr(Box<OxenError>),
-
-    #[error("Failed to open workspace name index database: {0}")]
-    OpenError(rocksdb::Error),
-
-    #[error("Failed to put key {0} in workspace name index. Error: {1}")]
-    PutError(String, rocksdb::Error),
-
-    #[error("Failed to delete key {0} from workspace name index. Error: {1}")]
-    DeleteError(String, rocksdb::Error),
-
-    #[error("Error iterating workspace name index: {0}")]
-    IterationError(rocksdb::Error),
 
     #[error("Error listing workspace directories: {0}")]
     ListWsErr(Box<OxenError>),
@@ -58,9 +32,36 @@ pub fn index_dir(repo: &LocalRepository) -> PathBuf {
         .join(WORKSPACE_NAME_INDEX_DIR)
 }
 
-/// Check if the workspace name index DB exists for this repo.
+/// What LMDB fixes when it opens the workspace name index. One entry per named workspace, so
+/// the map is sized for an index.
+struct WorkspaceNamesLmdb;
+
+impl LmdbConfig for WorkspaceNamesLmdb {
+    const MAP_SIZE: ByteSize = ByteSize::gib(1);
+    const DB_NAME: &'static str = "workspace_names";
+}
+
+/// The workspace name index for `repo`. Opens nothing until the first read or write.
+fn name_index_store(repo: &LocalRepository) -> Arc<dyn KvEngine> {
+    name_index_store_at(&index_dir(repo), repo.kv_backend())
+}
+
+/// The directory holding the workspace name index of the repository rooted at `repo_path`.
+pub(crate) fn index_dir_at(repo_path: &Path) -> PathBuf {
+    repo_path
+        .join(OXEN_HIDDEN_DIR)
+        .join(WORKSPACES_DIR)
+        .join(WORKSPACE_NAME_INDEX_DIR)
+}
+
+/// The workspace name index at `dir` on `backend`, for a migration naming both.
+pub(crate) fn name_index_store_at(dir: &Path, backend: KvBackend) -> Arc<dyn KvEngine> {
+    create_kv_store::<WorkspaceNamesLmdb>(dir, backend)
+}
+
+/// Check if the workspace name index exists for this repo.
 pub fn index_exists(repo: &LocalRepository) -> bool {
-    index_dir(repo).exists()
+    name_index_store(repo).exists()
 }
 
 /// Drops this repository's registry entry and its warm handle. A handle a caller still holds
@@ -69,123 +70,98 @@ pub fn index_exists(repo: &LocalRepository) -> bool {
 /// Call this after removing the index directory as well as before, since a handle opened while
 /// the removal ran answers [`get_index`] for a directory that no longer exists.
 pub fn remove_from_cache(repo: &LocalRepository) {
-    NAME_INDEX_DBS.forget(&index_dir(repo));
+    backend::forget(&index_dir(repo));
 }
 
 /// Drops the registry entries and warm handles under `repository_path`, with the same effect on
 /// open handles as [`remove_from_cache`].
 pub fn remove_from_cache_with_children(repository_path: &Path) {
-    NAME_INDEX_DBS.forget_prefix(repository_path);
+    backend::forget_prefix(repository_path);
 }
 
 pub struct WorkspaceNameIndex {
-    db: Arc<RwLock<DB>>,
+    index: Arc<dyn KvEngine>,
 }
 
 /// Returns a [`WorkspaceNameIndex`] handle for the given repository.
 ///
-/// Every concurrent caller for one repository receives the same handle, so a compound
-/// read-modify-write sequence runs against one lock. A caller whose repository is mid-open waits
-/// for that open, and callers for other repositories do not.
+/// Every concurrent caller for one repository shares one underlying store handle, which is what
+/// makes [`WorkspaceNameIndex::put_if_absent`] free of races. A caller whose repository is
+/// mid-open waits for that open, and callers for other repositories do not.
 pub fn get_index(repo: &LocalRepository) -> Result<WorkspaceNameIndex, WsError> {
-    let dir = index_dir(repo);
-    let db = NAME_INDEX_DBS.get_or_open(&dir, || {
-        util::fs::create_dir_all(&dir).map_err(|err| WsError::CreateDirErr(Box::new(err)))?;
-        let opts = db::key_val::opts::default();
-        db::open_with_lock_retry(|| DB::open(&opts, dunce::simplified(&dir)))
-            .map(RwLock::new)
-            .map_err(WsError::OpenError)
-    })?;
-    Ok(WorkspaceNameIndex { db })
+    Ok(WorkspaceNameIndex {
+        index: name_index_store(repo),
+    })
 }
 
 impl WorkspaceNameIndex {
     /// Get workspace ID by name. O(1).
     pub fn get_id_by_name(&self, name: &str) -> Result<Option<String>, WsError> {
-        let db = self.db.read();
-        match db.get(name.as_bytes()) {
-            Ok(Some(value)) => Ok(Some(String::from(
-                str::from_utf8(&value).map_err(|e| WsError::NonUtf8Key(name.to_string(), e))?,
-            ))),
-            Ok(None) => Ok(None),
-            Err(err) => Err(WsError::LookupErr(name.to_string(), err)),
+        match self.index.get(name.as_bytes())? {
+            Some(value) => Ok(Some(
+                str::from_utf8(&value)
+                    .map_err(|e| WsError::NonUtf8Key(name.to_string(), e))?
+                    .to_string(),
+            )),
+            None => Ok(None),
         }
     }
 
     /// Check if a name exists in the index. O(1).
     pub fn has_name(&self, name: &str) -> Result<bool, OxenError> {
-        let db = self.db.read();
-        match db.get_pinned(name.as_bytes()) {
-            Ok(Some(_)) => Ok(true),
-            Ok(None) => Ok(false),
-            Err(err) => Err(OxenError::basic_str(format!(
-                "Error checking workspace name index for '{name}': {err}"
-            ))),
-        }
+        Ok(self.index.contains(name.as_bytes())?)
     }
 
     /// Insert a name -> workspace_id mapping.
     pub fn put(&self, name: &str, workspace_id: &str) -> Result<(), WsError> {
-        let db = self.db.write();
-        Self::put_locked(&db, name, workspace_id)
+        self.index
+            .put(name.as_bytes(), workspace_id.as_bytes())
+            .map_err(WsError::from)
     }
 
     /// Insert the (name, workspace_id) mapping if `name` is not already present.
     /// Returns `Ok(None)` on success, or `Ok(Some(existing_id))` if `name` was
-    /// already taken. The get-then-put runs under a single write lock so two
+    /// already taken. The get-then-put runs in a single transaction so two
     /// concurrent callers cannot both observe an absent name and both insert.
     pub fn put_if_absent(&self, name: &str, workspace_id: &str) -> Result<Option<String>, WsError> {
-        let db = self.db.write();
-        if let Some(existing) = db
-            .get(name.as_bytes())
-            .map_err(|e| WsError::LookupErr(name.to_string(), e))?
-        {
-            let existing_id = str::from_utf8(&existing)
-                .map_err(|e| WsError::NonUtf8Key(name.to_string(), e))?
-                .to_string();
-            return Ok(Some(existing_id));
-        }
-        Self::put_locked(&db, name, workspace_id)?;
-        Ok(None)
+        self.index.with_txn(|txn| {
+            if let Some(existing) = txn.get(name.as_bytes())? {
+                let existing_id = str::from_utf8(&existing)
+                    .map_err(|e| WsError::NonUtf8Key(name.to_string(), e))?
+                    .to_string();
+                return Ok(Some(existing_id));
+            }
+            txn.put(name.as_bytes(), workspace_id.as_bytes())?;
+            Ok(None)
+        })
     }
 
     /// Remove a name from the index.
     pub fn delete(&self, name: &str) -> Result<(), WsError> {
-        let db = self.db.write();
-        db.delete(name.as_bytes())
-            .map_err(|e| WsError::DeleteError(name.to_string(), e))?;
-        Ok(())
+        self.index.delete(name.as_bytes()).map_err(WsError::from)
     }
 
     /// Remove all entries from the index.
     pub fn clear(&self) -> Result<(), WsError> {
-        let db = self.db.write();
-        Self::clear_locked(&db)
+        self.index
+            .with_txn(|txn| txn.clear().map_err(WsError::from))
     }
 
     /// List all (name, workspace_id) entries for debugging/testing.
     #[cfg(test)]
     pub fn list(&self) -> Result<Vec<(String, String)>, WsError> {
-        let db = self.db.read();
-        let iter = db.iterator(IteratorMode::Start);
+        use std::ops::ControlFlow;
+
         let mut results = Vec::new();
-        for item in iter {
-            match item {
-                Ok((key, value)) => match (str::from_utf8(&key), str::from_utf8(&value)) {
-                    (Ok(name), Ok(id)) => {
-                        results.push((name.to_string(), id.to_string()));
-                    }
-                    _ => {
-                        log::error!(
-                            "Could not decode workspace name index entry into valid UTF-8 strings."
-                        );
-                    }
-                },
-                Err(err) => {
-                    return Err(WsError::IterationError(err));
-                }
+        self.index.scan(&mut |key, value| {
+            match (str::from_utf8(key), str::from_utf8(value)) {
+                (Ok(name), Ok(id)) => results.push((name.to_string(), id.to_string())),
+                _ => log::error!(
+                    "Could not decode workspace name index entry into valid UTF-8 strings."
+                ),
             }
-        }
+            Ok(ControlFlow::Continue(()))
+        })?;
         Ok(results)
     }
 
@@ -200,11 +176,9 @@ impl WorkspaceNameIndex {
             Vec::new()
         };
 
-        // Hold the write lock across clear + every put so a concurrent reader
-        // never sees the index in a half-rebuilt state.
-        let db = self.db.write();
-        Self::clear_locked(&db)?;
-
+        // Read every config before touching the index, so the transaction below spans only the
+        // writes rather than a directory walk and a file read per workspace.
+        let mut named = Vec::new();
         for workspace_dir in workspace_dirs {
             let Some(config_path) = Workspace::existing_config_path_from_dir(&workspace_dir) else {
                 continue;
@@ -230,34 +204,20 @@ impl WorkspaceNameIndex {
                 }
             };
 
-            if let (Some(name), Some(id)) = (&config.workspace_name, &config.workspace_id) {
-                Self::put_locked(&db, name, id)?;
+            if let (Some(name), Some(id)) = (config.workspace_name, config.workspace_id) {
+                named.push((name, id));
             }
         }
 
-        Ok(())
-    }
-
-    fn put_locked(db: &DB, name: &str, workspace_id: &str) -> Result<(), WsError> {
-        db.put(name.as_bytes(), workspace_id.as_bytes())
-            .map_err(|e| WsError::PutError(name.to_string(), e))
-    }
-
-    fn clear_locked(db: &DB) -> Result<(), WsError> {
-        let iter = db.iterator(IteratorMode::Start);
-        for item in iter {
-            match item {
-                Ok((key, _)) => {
-                    db.delete(&key).map_err(|e| {
-                        WsError::PutError(String::from_utf8_lossy(&key).to_string(), e)
-                    })?;
-                }
-                Err(err) => {
-                    return Err(WsError::IterationError(err));
-                }
+        // Clear and refill in one commit so a concurrent reader never sees the index in a
+        // half-rebuilt state.
+        self.index.with_txn(|txn| {
+            txn.clear()?;
+            for (name, id) in &named {
+                txn.put(name.as_bytes(), id.as_bytes())?;
             }
-        }
-        Ok(())
+            Ok::<_, WsError>(())
+        })
     }
 }
 

@@ -208,6 +208,14 @@ pub const STREAM_SEGMENT_SIZE: u64 = 1024 * 1024 * 10;
 /// Standard buffer size for streaming I/O across the codebase — `BufReader` / `BufWriter`
 /// capacities, per-chunk sizes in Channel hand-off pipelines, and similar.
 pub const STREAMING_BUF_SIZE: usize = 10 * 1024 * 1024;
+
+/// The largest dir-hashes request body the server accepts, and the batch size the client pushes
+/// under. A client batches commits to stay below [`DIR_HASHES_BATCH_SIZE`], and the server's
+/// limit leaves headroom above it for a single commit that exceeds the batch size on its own.
+pub const DIR_HASHES_REQUEST_LIMIT: usize = 64 * 1024 * 1024;
+
+/// The body size a push aims for when batching commits' dir hashes into requests.
+pub const DIR_HASHES_BATCH_SIZE: usize = 16 * 1024 * 1024;
 /// The largest file an upload session or a workspace upload accepts, 1 TiB. This is provisional, to
 /// be raised when users need larger files.
 pub const MAX_FILE_SIZE: u64 = 1024 * 1024 * 1024 * 1024;

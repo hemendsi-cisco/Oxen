@@ -10,11 +10,11 @@ use std::str;
 use tar::{Archive, EntryType, Header};
 
 use crate::constants::{NODES_DIR, OXEN_HIDDEN_DIR, TREE_DIR};
+use crate::core::db::dir_hashes::dir_hashes_store::DirHashes;
 use crate::core::db::merkle_node::merkle_node_db::{CHILDREN_FILE, MerkleDbError, NODE_FILE};
 use crate::core::db::merkle_node::{MerkleNodeDB, MerkleNodeStore};
 use crate::core::node_sync_status;
 use crate::core::v_latest::index::CommitMerkleTree as CommitMerkleTreeLatest;
-use crate::core::v_latest::index::CommitMerkleTree;
 use crate::error::OxenError;
 use crate::model::merkle_tree::merkle_transport::{PackOptions, UnpackOptions};
 use crate::model::merkle_tree::node::{
@@ -754,18 +754,18 @@ fn r_list_files_by_type(
     Ok(())
 }
 
+/// Gives `new_commit_id` the same dir hashes `original_commit_id` has.
+///
+/// Reads the entries and writes them, rather than copying the store's files: the files belong to
+/// whichever engine the repository runs on, and a copy taken while a handle is open can capture a
+/// state that does not stand on its own.
 pub fn cp_dir_hashes_to(
     repo: &LocalRepository,
     original_commit_id: &MerkleHash,
     new_commit_id: &MerkleHash,
 ) -> Result<(), OxenError> {
-    let original_dir_hashes_path =
-        CommitMerkleTree::dir_hash_db_path_from_commit_id(repo, &original_commit_id.to_string());
-    let new_dir_hashes_path =
-        CommitMerkleTree::dir_hash_db_path_from_commit_id(repo, &new_commit_id.to_string());
-    util::fs::copy_dir_all(original_dir_hashes_path, new_dir_hashes_path)?;
-
-    Ok(())
+    let dir_hashes = DirHashes::open_existing(repo, &original_commit_id.to_string())?.read_all()?;
+    DirHashes::open(repo, &new_commit_id.to_string()).replace_all(&dir_hashes)
 }
 
 /// Pack the entire merkle tree into `out` as a tar-gz stream (server-canonical layout),

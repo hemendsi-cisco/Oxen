@@ -7,7 +7,7 @@ use crate::api::requests::RepoNew;
 use crate::config::RepositoryConfig;
 use crate::constants;
 use crate::core;
-use crate::core::db::merkle_node::MerkleNodeBackend;
+use crate::core::db::RepoBackends;
 use crate::core::refs::with_ref_manager;
 use crate::core::repo_locks;
 use crate::core::v_latest::commits::remove_commit_count_db_from_cache_with_children;
@@ -71,7 +71,7 @@ pub use clone::{clone, clone_url, deep_clone_url};
 pub use commits::commit;
 pub use download::download;
 pub use fetch::{fetch_all, fetch_branch};
-pub use init::init;
+pub use init::{init, init_with_backends};
 pub use load::load;
 pub use pull::{pull, pull_all, pull_remote_branch};
 pub use push::push;
@@ -173,6 +173,16 @@ pub fn get_by_namespace_and_name(
             OxenError::MerkleNodesOnFilesystem(_) => {
                 log::warn!("Repo at {repo_dir:?} is still on the filesystem merkle node backend")
             }
+            OxenError::KeyValueBackendMismatch {
+                configured, found, ..
+            } => log::warn!(
+                "Repo at {repo_dir:?} records the {configured} key-value backend but its stores are on {found}"
+            ),
+            OxenError::MerkleNodeBackendMismatch {
+                configured, found, ..
+            } => log::warn!(
+                "Repo at {repo_dir:?} records the {configured} merkle node backend but its nodes are on {found}"
+            ),
             _ => tracing::error!(oxen.repository_path = %repo_dir.display(), exception.message = ?err, "Error getting repo from dir"),
         })
         .map(Some)
@@ -643,6 +653,27 @@ pub async fn create(
     identity: Option<RepoIdentity>,
     server_s3_opts: Option<&S3Opts>,
 ) -> Result<LocalRepository, OxenError> {
+    create_with_backends(
+        root_dir,
+        new_repo,
+        identity,
+        server_s3_opts,
+        RepoBackends::default(),
+    )
+    .await
+}
+
+/// [`create`], with the new repository's stores on `backends` rather than on the default engines.
+///
+/// The engines are fixed here: each writes its own on-disk format, so a repository is served for
+/// the rest of its life on the engines that created it.
+pub async fn create_with_backends(
+    root_dir: &Path,
+    new_repo: RepoNew,
+    identity: Option<RepoIdentity>,
+    server_s3_opts: Option<&S3Opts>,
+    backends: RepoBackends,
+) -> Result<LocalRepository, OxenError> {
     if !is_valid_repo_name(&new_repo.name) {
         return Err(OxenError::InvalidRepoName(new_repo.name.into()));
     }
@@ -675,7 +706,7 @@ pub async fn create(
     })
     .await?;
 
-    let created = create_unclaimed(root_dir, new_repo, identity, server_s3_opts).await;
+    let created = create_unclaimed(root_dir, new_repo, identity, server_s3_opts, backends).await;
     if created.is_err()
         && let Some((namespace, name, repo_uuid)) = give_back
     {
@@ -716,6 +747,7 @@ async fn create_unclaimed(
     mut new_repo: RepoNew,
     identity: RepoIdentity,
     server_s3_opts: Option<&S3Opts>,
+    backends: RepoBackends,
 ) -> Result<LocalRepository, OxenError> {
     let files = new_repo.files.take().unwrap_or_default();
     let sync_dir = sync_dir.to_path_buf();
@@ -723,7 +755,13 @@ async fn create_unclaimed(
     let (repo_dir, saved) = tasks::spawn_blocking(move || {
         let repo_dir = create_placed_repo_dir(&sync_dir, identity.repo_uuid)?;
         log::debug!("repositories::create repo dir: {repo_dir:?}");
-        let saved = save_new_repo(&repo_dir, &new_repo, identity, server_s3_opts.as_ref());
+        let saved = save_new_repo(
+            &repo_dir,
+            &new_repo,
+            identity,
+            server_s3_opts.as_ref(),
+            backends,
+        );
         Ok::<_, OxenError>((repo_dir, saved))
     })
     .await??;
@@ -768,6 +806,7 @@ fn save_new_repo(
     new_repo: &RepoNew,
     identity: RepoIdentity,
     server_s3_opts: Option<&S3Opts>,
+    backends: RepoBackends,
 ) -> Result<LocalRepository, OxenError> {
     // Create oxen hidden dir
     let hidden_dir = util::fs::oxen_hidden_dir(repo_dir);
@@ -782,7 +821,8 @@ fn save_new_repo(
                 kind,
                 versions_path: None,
             }),
-        merkle_node_backend: Some(MerkleNodeBackend::Lmdb),
+        merkle_node_backend: Some(backends.merkle_node),
+        key_value_backend: Some(backends.key_value),
         identity: Some(identity),
         ..Default::default()
     };

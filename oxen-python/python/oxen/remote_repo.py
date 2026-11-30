@@ -702,3 +702,22 @@ class RemoteRepo:
         Raises if the repo does not exist yet.
         """
         return self._repo.storage_backend()
+
+    @property
+    def key_value_backend(self) -> Optional[str]:
+        """
+        The engine the server holds this repo's branches, staged entries, workspace name index,
+        merge conflicts, commit-count cache, and dir hashes on: "rocksdb", "lmdb", or "redb". A
+        clone of this repo puts its own stores on the same engine. `None` from a server too old
+        to report it. Raises if the repo does not exist yet.
+        """
+        return self._repo.key_value_backend()
+
+    @property
+    def merkle_node_backend(self) -> Optional[str]:
+        """
+        The engine the server holds this repo's merkle tree nodes on: "lmdb" or "redb". A clone
+        of this repo puts its own nodes on the same engine. `None` from a server too old to
+        report it. Raises if the repo does not exist yet.
+        """
+        return self._repo.merkle_node_backend()

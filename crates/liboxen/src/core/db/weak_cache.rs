@@ -60,17 +60,41 @@ impl<V> Default for Slot<V> {
 
 pub(crate) struct WeakDbCache<V> {
     slots: RwLock<HashMap<PathBuf, Arc<Slot<V>>>>,
-    warm: Mutex<LruCache<PathBuf, Arc<V>>>,
+    /// `None` in a weak-only registry, which keeps nothing open past its last caller.
+    warm: Option<Mutex<LruCache<PathBuf, Arc<V>>>>,
 }
 
+// Each registry on this cache belongs to one engine, and an engine is a Cargo feature, so a
+// build carrying fewer engines reaches fewer of these. A build with both registries still
+// reports anything genuinely unused.
+#[cfg_attr(not(all(feature = "rocksdb", feature = "redb")), allow(dead_code))]
 impl<V> WeakDbCache<V> {
     /// A registry that holds the `warm_capacity` most recently opened handles open after their
     /// last caller drops them.
     pub(crate) fn new(warm_capacity: NonZeroUsize) -> Self {
         Self {
             slots: RwLock::new(HashMap::new()),
-            warm: Mutex::new(LruCache::new(warm_capacity)),
+            warm: Some(Mutex::new(LruCache::new(warm_capacity))),
         }
+    }
+
+    /// A registry that keeps no handle open past its last caller, so a handle closes as soon as
+    /// every caller has dropped it and nothing has to forget the path first.
+    ///
+    /// This is what a store whose handle a long-lived owner holds wants: keep-warm buys nothing
+    /// when the owner already keeps the handle alive, and a forget aimed at other stores under the
+    /// same directory must not orphan this one. See the Merkle node store.
+    pub(crate) fn weak_only() -> Self {
+        Self {
+            slots: RwLock::new(HashMap::new()),
+            warm: None,
+        }
+    }
+
+    /// Drops `path`'s warm handle, if this registry keeps any.
+    fn drop_warm(&self, path: &Path) {
+        let forgotten = self.warm.as_ref().and_then(|warm| warm.lock().pop(path));
+        drop(forgotten);
     }
 
     /// The shared handle for `path`, calling `open` to create one when no live handle exists.
@@ -96,12 +120,11 @@ impl<V> WeakDbCache<V> {
         // path forgotten during the open stays forgotten.
         let evicted = {
             let slots = self.slots.read();
-            if slots.get(path).is_some_and(|live| Arc::ptr_eq(live, &slot)) {
-                self.warm
-                    .lock()
-                    .push(path.to_path_buf(), Arc::clone(&opened))
-            } else {
-                None
+            match self.warm.as_ref() {
+                Some(warm) if slots.get(path).is_some_and(|live| Arc::ptr_eq(live, &slot)) => {
+                    warm.lock().push(path.to_path_buf(), Arc::clone(&opened))
+                }
+                _ => None,
             }
         };
         drop(evicted);
@@ -112,16 +135,14 @@ impl<V> WeakDbCache<V> {
     /// and closes on its last drop; the next opener for `path` opens a fresh handle.
     pub(crate) fn forget(&self, path: &Path) {
         self.slots.write().remove(path);
-        let forgotten = self.warm.lock().pop(path);
-        drop(forgotten);
+        self.drop_warm(path);
     }
 
     /// Drops `path`'s warm handle, and its registry entry once no caller holds or is opening
     /// one, reporting whether the handle is closed. A caller still holding it keeps the entry, so
     /// callers after it go on sharing that handle.
     pub(crate) fn close(&self, path: &Path) -> bool {
-        let forgotten = self.warm.lock().pop(path);
-        drop(forgotten);
+        self.drop_warm(path);
         let mut slots = self.slots.write();
         let held = slots.get(path).is_some_and(Slot::is_held);
         if !held {
@@ -136,18 +157,21 @@ impl<V> WeakDbCache<V> {
         self.slots
             .write()
             .retain(|path, _| !path.starts_with(prefix));
-        let forgotten: Vec<_> = {
-            let mut warm = self.warm.lock();
-            let under_prefix: Vec<PathBuf> = warm
-                .iter()
-                .map(|(path, _)| path)
-                .filter(|path| path.starts_with(prefix))
-                .cloned()
-                .collect();
-            under_prefix
-                .iter()
-                .filter_map(|path| warm.pop(path))
-                .collect()
+        let forgotten: Vec<_> = match self.warm.as_ref() {
+            Some(warm) => {
+                let mut warm = warm.lock();
+                let under_prefix: Vec<PathBuf> = warm
+                    .iter()
+                    .map(|(path, _)| path)
+                    .filter(|path| path.starts_with(prefix))
+                    .cloned()
+                    .collect();
+                under_prefix
+                    .iter()
+                    .filter_map(|path| warm.pop(path))
+                    .collect()
+            }
+            None => Vec::new(),
         };
         drop(forgotten);
     }
@@ -155,7 +179,10 @@ impl<V> WeakDbCache<V> {
     /// Every handle keep-warm holds, with its path, taken out of keep-warm. A handle a caller
     /// still holds stays live for that caller, and its registry entry with it.
     pub(crate) fn drain_warm(&self) -> Vec<(PathBuf, Arc<V>)> {
-        let mut warm = self.warm.lock();
+        let Some(warm) = self.warm.as_ref() else {
+            return Vec::new();
+        };
+        let mut warm = warm.lock();
         let mut drained = Vec::with_capacity(warm.len());
         while let Some(entry) = warm.pop_lru() {
             drained.push(entry);

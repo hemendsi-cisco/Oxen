@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::Path;
 
 use async_trait::async_trait;
 use clap::{Arg, Command};
@@ -39,7 +39,7 @@ impl RunCmd for DbListCmd {
             .get_one::<String>("limit")
             .map(|x| x.parse::<usize>().expect("limit must be valid size"));
 
-        command::db::list(PathBuf::from(path), limit)?;
+        command::db::list(Path::new(path), limit)?;
 
         Ok(())
     }

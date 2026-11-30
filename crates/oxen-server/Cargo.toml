@@ -24,7 +24,16 @@ name = "oxen-server"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["liboxen/default"]
+
+# Pass liboxen's storage-engine features through, so a server can be built on one engine.
+rocksdb = ["liboxen/rocksdb"]
+lmdb = ["liboxen/lmdb"]
+redb = ["liboxen/redb"]
+
+# Pass liboxen's tabular engine through, so a build without it refuses data-frame work rather
+# than carrying the engine.
+duckdb = ["liboxen/duckdb"]
 metrics = ["liboxen/metrics", "dep:metrics", "dep:metrics-exporter-prometheus"]
 # `tracing-actix-web/opentelemetry_0_32` is what extracts an inbound `traceparent` and parents the
 # HTTP root span to it. It must name the same `opentelemetry` minor the rest of the workspace
@@ -53,14 +62,13 @@ dunce = { workspace = true }
 flate2 = { workspace = true }
 futures-util = { workspace = true }
 hex = { workspace = true }
-liboxen = { workspace = true }
+liboxen = { workspace = true, default-features = false }
 log = { workspace = true }
 metrics = { workspace = true, optional = true }
 metrics-exporter-prometheus = { workspace = true, optional = true }
 mime = { workspace = true }
 percent-encoding = { workspace = true }
 regex = { workspace = true }
-rocksdb = { workspace = true }
 sanitize-filename = { workspace = true }
 sentry = { workspace = true }
 sentry-actix = { workspace = true }
@@ -89,7 +97,7 @@ actix-multipart-test = { workspace = true }
 # Only so tests can construct an `image::ImageError` and read a resized image's size; the crate
 # itself reaches image handling through liboxen.
 image = { workspace = true }
-liboxen = { workspace = true, features = ["test-utils"] }
+liboxen = { workspace = true, default-features = false, features = ["test-utils"] }
 mockito = { workspace = true }
 # Only so the error-mapping tests can construct a `PolarsError`; the crate itself reaches data
 # frame handling through liboxen.

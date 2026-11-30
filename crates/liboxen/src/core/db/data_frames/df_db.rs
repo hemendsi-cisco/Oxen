@@ -1,4 +1,5 @@
-//! Abstraction over DuckDB database to write and read dataframes from disk.
+//! Writing and reading data frames on disk, over the tabular seam in
+//! [`crate::core::db::data_frames::engine`].
 //!
 //! # One instance per database file
 //!
@@ -36,6 +37,9 @@ use crate::constants::{
     OXEN_ID_COL, OXEN_ROW_ID_COL, OXEN_ROW_ID_SEQ, TABLE_NAME,
 };
 
+use crate::core::db::data_frames::engine::{
+    self, OpenMode, OpenOptions, Params, TabularConn, TabularError, Value,
+};
 use crate::core::db::data_frames::weak_duck_cache::{CachedConn, WeakDuckCache};
 use crate::core::db::data_frames::{DataFrameError, rows};
 use crate::core::df::tabular;
@@ -49,14 +53,11 @@ use crate::model::data_frame::schema::Field;
 use crate::model::data_frame::schema::Schema;
 use crate::opts::DFOpts;
 use crate::{model, util};
-use duckdb::arrow::record_batch::RecordBatch;
-use duckdb::{OptionalExt, ToSql, params};
 use polars::prelude::*;
 use sqlparser::ast::{self, Expr as SqlExpr, SelectItem, Statement, Value as SqlValue};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use std::collections::HashMap;
-use std::io::Cursor;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -196,7 +197,7 @@ impl DfDBManager {
     /// currently open.
     pub fn with_conn<F, T>(&self, operation: F) -> Result<T, DataFrameError>
     where
-        F: FnOnce(&duckdb::Connection) -> Result<T, DataFrameError>,
+        F: FnOnce(&TabularConn) -> Result<T, DataFrameError>,
     {
         let mut slot = self.df_db.lock();
         if let Some(conn) = slot.as_ref() {
@@ -214,7 +215,7 @@ impl DfDBManager {
     /// `export` fails.
     pub(crate) fn with_export_conn<F, T>(&self, export: F) -> Result<T, DataFrameError>
     where
-        F: FnOnce(&duckdb::Connection) -> Result<T, DataFrameError>,
+        F: FnOnce(&TabularConn) -> Result<T, DataFrameError>,
     {
         self.with_conn(|conn| {
             conn.execute_batch(&format!("SET memory_limit = '{DUCKDB_EXPORT_MAX_MEMORY}'"))?;
@@ -231,7 +232,7 @@ impl DfDBManager {
     /// it if it is not currently open.
     pub fn with_conn_mut<F, T>(&self, operation: F) -> Result<T, DataFrameError>
     where
-        F: FnOnce(&mut duckdb::Connection) -> Result<T, DataFrameError>,
+        F: FnOnce(&mut TabularConn) -> Result<T, DataFrameError>,
     {
         let mut slot = self.df_db.lock();
         if let Some(conn) = slot.as_mut() {
@@ -245,32 +246,25 @@ impl DfDBManager {
     }
 }
 
-/// Open a read-write DuckDB connection at `path` with external file access enabled.
-// The one sanctioned read-write `open_with_flags` call; disallowed elsewhere (see
-// clippy.toml).
-#[allow(clippy::disallowed_methods)]
-fn open_duckdb_connection(path: &Path) -> Result<duckdb::Connection, duckdb::Error> {
-    let config = duckdb::Config::default()
-        .threads(DUCKDB_THREADS)?
-        .max_memory(DUCKDB_MAX_MEMORY)?;
-    duckdb::Connection::open_with_flags(path, config)
+/// Open a read-write connection at `path` with external file access enabled.
+fn open_duckdb_connection(path: &Path) -> Result<TabularConn, TabularError> {
+    TabularConn::open(path, open_options(OpenMode::ReadWrite))
 }
 
-/// Open a hardened, read-only DuckDB connection at `path`: external file access
-/// off, extension autoload/install off, configuration locked. Caller-supplied query
-/// text run on it can read the indexed tables but cannot read or write host files,
-/// attach other databases, or load extensions.
-// The one sanctioned `open_with_flags` call; disallowed elsewhere (see clippy.toml).
-#[allow(clippy::disallowed_methods)]
-fn open_hardened_query_connection(path: &Path) -> Result<duckdb::Connection, duckdb::Error> {
-    let config = duckdb::Config::default()
-        .threads(DUCKDB_THREADS)?
-        .max_memory(DUCKDB_MAX_MEMORY)?
-        .access_mode(duckdb::AccessMode::ReadOnly)?
-        .enable_external_access(false)?
-        .enable_autoload_extension(false)?
-        .with("lock_configuration", "true")?;
-    duckdb::Connection::open_with_flags(path, config)
+/// Open a hardened, read-only connection at `path`: external file access off, extension
+/// autoload/install off, configuration locked. Caller-supplied query text run on it can read the
+/// indexed tables but cannot read or write host files, attach other databases, or load
+/// extensions.
+fn open_hardened_query_connection(path: &Path) -> Result<TabularConn, TabularError> {
+    TabularConn::open(path, open_options(OpenMode::HardenedReadOnly))
+}
+
+fn open_options(mode: OpenMode) -> OpenOptions {
+    OpenOptions {
+        mode,
+        threads: DUCKDB_THREADS,
+        max_memory: DUCKDB_MAX_MEMORY,
+    }
 }
 
 /// Run `operation` against a hardened, read-only connection to the DuckDB file at
@@ -279,7 +273,7 @@ fn open_hardened_query_connection(path: &Path) -> Result<duckdb::Connection, duc
 /// held (it is not reentrant).
 pub fn with_hardened_query_conn<F, T>(db_path: &Path, operation: F) -> Result<T, DataFrameError>
 where
-    F: FnOnce(&duckdb::Connection) -> Result<T, DataFrameError>,
+    F: FnOnce(&TabularConn) -> Result<T, DataFrameError>,
 {
     with_df_db_manager(db_path, |manager| {
         let mut slot = manager.df_db.lock();
@@ -303,7 +297,7 @@ where
 /// returned without touching the database file. open() can fail for reasons unrelated to the WAL
 /// (permissions, lock held by another process, etc.) and the caller is in a better position to
 /// decide whether re-indexing is appropriate.
-pub fn get_connection(path: &Path) -> Result<duckdb::Connection, DataFrameError> {
+pub fn get_connection(path: &Path) -> Result<TabularConn, DataFrameError> {
     log::debug!("get_connection: Opening new DuckDB connection for path: {path:?}");
 
     if let Some(parent) = path.parent() {
@@ -355,10 +349,7 @@ pub fn get_connection(path: &Path) -> Result<duckdb::Connection, DataFrameError>
 
 /// Flush any leftover WAL from a prior session so it cannot cause replay issues later (e.g. after a
 /// crash, or an exit without [`flush_all_df_db_connections`]).
-fn open_success(
-    conn: duckdb::Connection,
-    path: &Path,
-) -> Result<duckdb::Connection, DataFrameError> {
+fn open_success(conn: TabularConn, path: &Path) -> Result<TabularConn, DataFrameError> {
     if let Err(e) = conn.execute_batch("CHECKPOINT") {
         log::warn!("get_connection: CHECKPOINT after open failed for {path:?}: {e}");
     }
@@ -384,27 +375,27 @@ fn wal_path_for(db_path: &Path) -> PathBuf {
 
 /// Create a table in a duckdb database based on an oxen schema.
 pub fn create_table_if_not_exists(
-    conn: &duckdb::Connection,
+    conn: &TabularConn,
     name: &str,
     schema: &Schema,
-) -> Result<String, duckdb::Error> {
+) -> Result<String, TabularError> {
     p_create_table_if_not_exists(conn, name, &schema.fields)
 }
 
 /// Drop a table in a duckdb database.
-pub fn drop_table(conn: &duckdb::Connection, table_name: &str) -> Result<(), duckdb::Error> {
+pub fn drop_table(conn: &TabularConn, table_name: &str) -> Result<(), TabularError> {
     let sql = format!("DROP TABLE IF EXISTS {table_name}");
     log::debug!("drop_table sql: {sql}");
-    conn.execute(&sql, [])?;
+    conn.execute(&sql, &[])?;
     Ok(())
 }
 
-pub fn table_exists(conn: &duckdb::Connection, table_name: &str) -> Result<bool, duckdb::Error> {
+pub fn table_exists(conn: &TabularConn, table_name: &str) -> Result<bool, TabularError> {
     log::debug!("checking exists in path {conn:?}");
     let sql = "SELECT EXISTS (SELECT 1 FROM duckdb_tables WHERE table_name = ?) AS table_exists";
-    let exists: bool = {
-        let mut stmt = conn.prepare(sql)?;
-        stmt.query_row(params![table_name], |row| row.get(0))?
+    let exists = match conn.query_one(sql, &[table_name.into()])? {
+        Some(row) => row.bool(0)?,
+        None => false,
     };
     log::debug!("got exists: {exists}");
     Ok(exists)
@@ -415,10 +406,7 @@ pub fn table_exists(conn: &duckdb::Connection, table_name: &str) -> Result<bool,
 /// the workspace read path projects the tracking columns, so a query against
 /// such a table fails to bind. Callers use this to treat a partial table as not
 /// indexed and rebuild it rather than serving an unqueryable one.
-pub fn table_is_fully_indexed(
-    conn: &duckdb::Connection,
-    table_name: &str,
-) -> Result<bool, duckdb::Error> {
+pub fn table_is_fully_indexed(conn: &TabularConn, table_name: &str) -> Result<bool, TabularError> {
     if !table_exists(conn, table_name)? {
         return Ok(false);
     }
@@ -446,53 +434,33 @@ pub fn quote_ident(name: &str) -> String {
 
 /// Create a table from a set of oxen fields with data types.
 fn p_create_table_if_not_exists(
-    conn: &duckdb::Connection,
+    conn: &TabularConn,
     table_name: &str,
     fields: &[Field],
-) -> Result<String, duckdb::Error> {
+) -> Result<String, TabularError> {
     let columns: Vec<String> = fields.iter().map(|f| f.to_sql()).collect();
     let columns = columns.join(" NOT NULL,\n");
     let sql = format!("CREATE TABLE IF NOT EXISTS {table_name} (\n{columns});");
     log::debug!("create_table sql: {sql}");
-    conn.execute(&sql, [])?;
+    conn.execute(&sql, &[])?;
     Ok(table_name.to_owned())
 }
 
 /// Get the schema from the table.
-pub fn get_schema(conn: &duckdb::Connection, table_name: &str) -> Result<Schema, duckdb::Error> {
+pub fn get_schema(conn: &TabularConn, table_name: &str) -> Result<Schema, TabularError> {
     let sql = format!(
         "SELECT column_name, data_type FROM information_schema.columns WHERE table_name == '{table_name}'"
     );
 
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map([], |row| {
-        let column_name: String = row.get(0)?;
-        let data_type: String = row.get(1)?;
-
-        Ok((column_name, data_type))
-    })?;
-
-    let fields = {
-        let mut fields = vec![];
-        for row in rows {
-            let (column_name, data_type) = row?;
-            fields.push(Field::new(
-                &column_name,
-                &model::data_frame::schema::DataType::from_sql(data_type).as_str(),
-            ));
-        }
-        fields
-    };
-
-    Ok(Schema::new(fields))
+    Ok(Schema::new(schema_fields(conn, &sql)?))
 }
 
 // Get the schema from the table excluding specified columns - useful for virtual cols like .oxen.diff.status
 pub fn get_schema_excluding_cols(
-    conn: &duckdb::Connection,
+    conn: &TabularConn,
     table_name: &str,
     cols: &[&str],
-) -> Result<Schema, duckdb::Error> {
+) -> Result<Schema, TabularError> {
     let sql = format!(
         "SELECT column_name, data_type FROM information_schema.columns WHERE table_name == '{}' AND column_name NOT IN ({})",
         table_name,
@@ -502,51 +470,40 @@ pub fn get_schema_excluding_cols(
             .join(", ")
     );
 
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map([], |row| {
-        let column_name: String = row.get(0)?;
-        let data_type: String = row.get(1)?;
+    Ok(Schema::new(schema_fields(conn, &sql)?))
+}
 
-        Ok((column_name, data_type))
-    })?;
-
-    let fields = {
-        let mut fields = vec![];
-        for row in rows {
-            let (column_name, data_type) = row?;
-            fields.push(Field::new(
-                &column_name,
-                &model::data_frame::schema::DataType::from_sql(data_type).as_str(),
-            ));
-        }
-        fields
-    };
-
-    Ok(Schema::new(fields))
+/// The fields `sql` names, which selects `column_name` and `data_type` from
+/// `information_schema.columns`.
+fn schema_fields(conn: &TabularConn, sql: &str) -> Result<Vec<Field>, TabularError> {
+    conn.query_rows(sql, &[])?
+        .iter()
+        .map(|row| {
+            Ok(Field::new(
+                &row.text(0)?,
+                &model::data_frame::schema::DataType::from_sql(row.text(1)?).as_str(),
+            ))
+        })
+        .collect()
 }
 
 /// Query number of rows in a table.
-pub fn count(conn: &duckdb::Connection, table_name: &str) -> Result<usize, DataFrameError> {
+pub fn count(conn: &TabularConn, table_name: &str) -> Result<usize, DataFrameError> {
     let sql = format!("SELECT count(*) FROM {table_name}");
-    let mut stmt = conn.prepare(&sql)?;
-    let mut rows = stmt.query([])?;
-    if let Some(row) = rows.next()? {
-        let size: usize = row.get(0)?;
-        Ok(size)
-    } else {
-        Err(DataFrameError::NoRowsInTable(table_name.to_string()))
+    match conn.query_one(&sql, &[])? {
+        Some(row) => Ok(row.usize(0)?),
+        None => Err(DataFrameError::NoRowsInTable(table_name.to_string())),
     }
 }
 
 /// Query number of rows `sql` selects, without materializing them.
-pub fn count_sql(conn: &duckdb::Connection, sql: &str) -> Result<usize, DataFrameError> {
+pub fn count_sql(conn: &TabularConn, sql: &str) -> Result<usize, DataFrameError> {
     let sql = composable(sql)?;
-    let count = conn.query_row(
-        &format!("SELECT count(*) FROM ({sql}) AS _oxen_count"),
-        [],
-        |row| row.get(0),
-    )?;
-    Ok(count)
+    let sql = format!("SELECT count(*) FROM ({sql}) AS _oxen_count");
+    match conn.query_one(&sql, &[])? {
+        Some(row) => Ok(row.usize(0)?),
+        None => Err(DataFrameError::NoRowsFound),
+    }
 }
 
 /// Render `sql` as one statement that can be composed onto, dropping the trailing
@@ -566,18 +523,14 @@ fn composable(sql: &str) -> Result<String, DataFrameError> {
 
 /// Query number of rows in a table.
 pub fn count_where(
-    conn: &duckdb::Connection,
+    conn: &TabularConn,
     table_name: &str,
     where_clause: &str,
 ) -> Result<usize, DataFrameError> {
     let sql = format!("SELECT count(*) FROM {table_name} WHERE {where_clause}");
-    let mut stmt = conn.prepare(&sql)?;
-    let mut rows = stmt.query([])?;
-    if let Some(row) = rows.next()? {
-        let size: usize = row.get(0)?;
-        Ok(size)
-    } else {
-        Err(DataFrameError::NoRowsInTable(table_name.to_string()))
+    match conn.query_one(&sql, &[])? {
+        Some(row) => Ok(row.usize(0)?),
+        None => Err(DataFrameError::NoRowsInTable(table_name.to_string())),
     }
 }
 
@@ -587,7 +540,7 @@ pub fn count_where(
 // (such as the commit metadata db queries, which it currently breaks.)
 
 pub fn select(
-    conn: &duckdb::Connection,
+    conn: &TabularConn,
     stmt: &sql::Select,
     opts: Option<&DFOpts>,
 ) -> Result<DataFrame, DataFrameError> {
@@ -596,7 +549,7 @@ pub fn select(
 }
 
 pub fn export(
-    conn: &duckdb::Connection,
+    conn: &TabularConn,
     sql: &str,
     _opts: Option<&DFOpts>,
     tmp_path: &Path,
@@ -610,7 +563,7 @@ pub fn export(
     }
     let export_sql = wrap_sql_for_export(sql, tmp_path);
     log::debug!("export_sql: {export_sql}");
-    conn.execute(&export_sql, [])?;
+    conn.execute(&export_sql, &[])?;
     Ok(())
 }
 
@@ -629,7 +582,7 @@ pub fn export(
 ///   `_oxen_row_id` where that column resolves against it, so a page names the
 ///   same rows on every read. See [`SqlShape`].
 pub fn prepare_sql(
-    conn: &duckdb::Connection,
+    conn: &TabularConn,
     stmt: &str,
     opts: Option<&DFOpts>,
 ) -> Result<String, DataFrameError> {
@@ -756,7 +709,7 @@ fn sql_shape(sql: &str) -> Result<SqlShape, DataFrameError> {
 /// Use this for DuckDB: the sqlparser dialect for all SQL destined for it.
 pub(crate) const DIALECT: PostgreSqlDialect = PostgreSqlDialect {};
 
-fn add_special_columns(conn: &duckdb::Connection, sql: &str) -> Result<String, DataFrameError> {
+fn add_special_columns(conn: &TabularConn, sql: &str) -> Result<String, DataFrameError> {
     let original_schema = get_schema(conn, TABLE_NAME)?;
 
     let ast = {
@@ -793,32 +746,14 @@ fn add_special_columns(conn: &duckdb::Connection, sql: &str) -> Result<String, D
         .collect::<Vec<_>>()
         .join(";");
 
-    let records: Vec<RecordBatch> = {
-        let mut stmt = conn.prepare(&query_with_limit)?;
-        stmt.query_arrow([])?.collect()
-    };
-
-    // Retrieve and print the schema (column names)
-    let result_fields = {
-        let mut result_fields = vec![];
-        if let Some(first_batch) = records.first() {
-            let schema = first_batch.schema();
-            for field in schema.fields() {
-                result_fields.push(Field::new(
-                    field.name(),
-                    field.data_type().to_string().as_str(),
-                ));
-            }
-        }
-        result_fields
-    };
+    let result_field_names = conn.column_names(&query_with_limit)?;
 
     let original_field_names: Vec<&str> = original_schema
         .fields
         .iter()
         .map(|f| f.name.as_str())
         .collect();
-    let result_field_names: Vec<&str> = result_fields.iter().map(|f| f.name.as_str()).collect();
+    let result_field_names: Vec<&str> = result_field_names.iter().map(String::as_str).collect();
 
     let is_subset = result_field_names
         .iter()
@@ -861,7 +796,7 @@ fn add_special_columns(conn: &duckdb::Connection, sql: &str) -> Result<String, D
 }
 
 pub fn select_str(
-    conn: &duckdb::Connection,
+    conn: &TabularConn,
     sql: &str,
     opts: Option<&DFOpts>,
 ) -> Result<DataFrame, DataFrameError> {
@@ -871,55 +806,33 @@ pub fn select_str(
     Ok(df)
 }
 
-pub fn select_raw(conn: &duckdb::Connection, stmt: &str) -> Result<DataFrame, DataFrameError> {
-    select_raw_with_params(conn, stmt, [])
+pub fn select_raw(conn: &TabularConn, stmt: &str) -> Result<DataFrame, DataFrameError> {
+    select_raw_with_params(conn, stmt, &[])
 }
 
 /// Like [`select_raw`] but binds `params` into the prepared statement. Use this
 /// (rather than interpolating) whenever a value in the predicate comes from a
 /// request, so a value containing a quote can't alter the query.
-pub fn select_raw_with_params<P: duckdb::Params>(
-    conn: &duckdb::Connection,
+pub fn select_raw_with_params(
+    conn: &TabularConn,
     stmt: &str,
-    params: P,
+    params: Params<'_>,
 ) -> Result<DataFrame, DataFrameError> {
-    let records: Vec<RecordBatch> = {
-        let mut stmt = conn.prepare(stmt)?;
-        stmt.query_arrow(params)?.collect()
-    };
-
-    if records.is_empty() {
-        return Ok(DataFrame::default());
-    }
-
-    let df = record_batches_to_polars_df(records)?;
-
-    Ok(df)
+    Ok(conn.query_df(stmt, params)?)
 }
 
 /// Like [`select_raw`], but returns `None` instead of a `DataFrame` when the
 /// result exceeds `max_rows`, and stops reading once it does.
 pub fn select_raw_capped(
-    conn: &duckdb::Connection,
+    conn: &TabularConn,
     stmt: &str,
     max_rows: usize,
 ) -> Result<Option<DataFrame>, DataFrameError> {
-    let mut records: Vec<RecordBatch> = Vec::new();
-    let mut total_rows: usize = 0;
-    let mut stmt = conn.prepare(stmt)?;
-    for batch in stmt.query_arrow([])? {
-        total_rows += batch.num_rows();
-        records.push(batch);
-        if total_rows > max_rows {
-            return Ok(None);
-        }
-    }
-
-    Ok(Some(record_batches_to_polars_df(records)?))
+    Ok(conn.query_df_capped(stmt, max_rows)?)
 }
 
 pub fn modify_row_with_polars_df(
-    conn: &duckdb::Connection,
+    conn: &TabularConn,
     table_name: &str,
     id: &str,
     df: &DataFrame,
@@ -948,29 +861,17 @@ pub fn modify_row_with_polars_df(
 
     let values = df.get(0).unwrap(); // Checked above
 
-    let mut boxed_values: Vec<Box<dyn ToSql>> = values
+    let mut params: Vec<Value> = values
         .iter()
-        .map(|v| tabular::value_to_tosql(v.to_owned()))
+        .map(|v| tabular::value_to_param(v.to_owned()))
         .collect();
-    boxed_values.push(Box::new(id.to_string()));
+    params.push(id.into());
 
-    let params: Vec<&dyn ToSql> = boxed_values
-        .iter()
-        .map(|boxed_value| &**boxed_value as &dyn ToSql)
-        .collect();
-
-    let result_set: Vec<RecordBatch> = {
-        let mut stmt = conn.prepare(&sql)?;
-        stmt.query_arrow(params.as_slice())?.collect()
-    };
-
-    let df = record_batches_to_polars_df(result_set)?;
-
-    Ok(df)
+    Ok(conn.query_df(&sql, &params)?)
 }
 
 pub fn modify_rows_with_polars_df(
-    conn: &duckdb::Connection,
+    conn: &TabularConn,
     table_name: &str,
     row_map: &HashMap<String, DataFrame>,
 ) -> Result<DataFrame, DataFrameError> {
@@ -984,7 +885,7 @@ pub fn modify_rows_with_polars_df(
 
     let (set_clauses, all_params) = {
         let mut set_clauses = Vec::new();
-        let mut all_params: Vec<Box<dyn ToSql>> = Vec::new();
+        let mut all_params: Vec<Value> = Vec::new();
 
         for col_name in &column_names {
             // The CASE expression hides the target column's type from the
@@ -1006,8 +907,8 @@ pub fn modify_rows_with_polars_df(
                 // a stable order across columns (the map is not mutated), so the
                 // (id, value) params line up with the placeholders positionally.
                 case_clauses.push(format!("WHEN \"{OXEN_ID_COL}\" = ? THEN {placeholder}"));
-                all_params.push(Box::new(id.clone()));
-                all_params.push(Box::new(tabular::value_to_tosql(value)));
+                all_params.push(id.into());
+                all_params.push(tabular::value_to_param(value));
             }
             set_clauses.push(format!(
                 "{} = CASE {} END",
@@ -1018,7 +919,7 @@ pub fn modify_rows_with_polars_df(
 
         // Add all row IDs to the parameters for the WHERE clause
         for id in row_map.keys() {
-            all_params.push(Box::new(id.clone()));
+            all_params.push(id.into());
         }
 
         (set_clauses, all_params)
@@ -1032,19 +933,7 @@ pub fn modify_rows_with_polars_df(
         row_map.keys().map(|_| "?").collect::<Vec<_>>().join(", ")
     );
 
-    let params: Vec<&dyn ToSql> = all_params
-        .iter()
-        .map(|boxed_value| &**boxed_value as &dyn ToSql)
-        .collect();
-
-    let result_set: Vec<RecordBatch> = {
-        let mut stmt = conn.prepare(&sql)?;
-        stmt.query_arrow(params.as_slice())?.collect()
-    };
-
-    let df = record_batches_to_polars_df(result_set)?;
-
-    Ok(df)
+    Ok(conn.query_df(&sql, &all_params)?)
 }
 
 /// The DuckDB function that reads a data frame file with `extension` into an index, or
@@ -1064,7 +953,7 @@ pub(crate) fn duckdb_reader(extension: &str) -> Result<&'static str, DataFrameEr
 // For now, just treat the extension as law
 pub fn index_file_with_id(
     path: &Path,
-    conn: &duckdb::Connection,
+    conn: &TabularConn,
     extension: &str,
 ) -> Result<(), DataFrameError> {
     log::debug!("df_db:index_file() at path {path:?} into path {conn:?}");
@@ -1081,11 +970,7 @@ pub fn index_file_with_id(
     // up front instead. Case-insensitive to match DuckDB's identifier
     // resolution: `_OXEN_ID` collides with `_oxen_id` just the same.
     let describe_sql = format!("DESCRIBE SELECT * FROM {read_clause}");
-    let file_cols: Vec<String> = {
-        let mut stmt = conn.prepare(&describe_sql)?;
-        stmt.query_map([], |row| row.get(0))?
-            .collect::<Result<_, _>>()?
-    };
+    let file_cols = first_column(conn, &describe_sql)?;
     if let Some(reserved) = file_cols.into_iter().find(|col| {
         OXEN_COLS
             .iter()
@@ -1106,7 +991,7 @@ pub fn index_file_with_id(
          row_number() OVER () AS {OXEN_ROW_ID_COL} \
          FROM {read_clause};"
     );
-    conn.execute(&query, [])?;
+    conn.execute(&query, &[])?;
 
     match extension {
         "jsonl" | "json" | "ndjson" => {
@@ -1114,19 +999,14 @@ pub fn index_file_with_id(
             let alter_query = format!(
                 "SELECT column_name FROM information_schema.columns WHERE table_name = '{DUCKDB_DF_TABLE_NAME}' AND data_type LIKE 'STRUCT%'"
             );
-            let struct_cols: Vec<String> = {
-                let mut stmt = conn.prepare(&alter_query)?;
-                stmt.query_map([], |row| row.get(0))?
-                    .filter_map(|r| r.ok())
-                    .collect()
-            };
+            let struct_cols = first_column(conn, &alter_query)?;
 
             for col in struct_cols {
                 let alter = format!(
                     "ALTER TABLE {DUCKDB_DF_TABLE_NAME} ALTER COLUMN {} TYPE JSON",
                     quote_ident(&col)
                 );
-                conn.execute(&alter, [])?;
+                conn.execute(&alter, &[])?;
             }
 
             // Convert JSON[] columns to VARCHAR[]. `read_json` types a list as
@@ -1142,12 +1022,7 @@ pub fn index_file_with_id(
             let alter_query = format!(
                 "SELECT column_name FROM information_schema.columns WHERE table_name = '{DUCKDB_DF_TABLE_NAME}' AND data_type = 'JSON[]'"
             );
-            let json_list_cols: Vec<String> = {
-                let mut stmt = conn.prepare(&alter_query)?;
-                stmt.query_map([], |row| row.get(0))?
-                    .filter_map(|r| r.ok())
-                    .collect()
-            };
+            let json_list_cols = first_column(conn, &alter_query)?;
 
             for col in json_list_cols {
                 let ident = quote_ident(&col);
@@ -1155,7 +1030,7 @@ pub fn index_file_with_id(
                     "ALTER TABLE {DUCKDB_DF_TABLE_NAME} ALTER COLUMN {ident} TYPE VARCHAR[] \
                      USING list_transform({ident}, lambda x: json_extract_string(x, '$'))"
                 );
-                conn.execute(&alter, [])?;
+                conn.execute(&alter, &[])?;
             }
         }
         _ => {}
@@ -1165,17 +1040,19 @@ pub fn index_file_with_id(
         "ALTER TABLE {DUCKDB_DF_TABLE_NAME} ALTER COLUMN {OXEN_ID_COL} SET DEFAULT CAST(uuid() AS VARCHAR);"
     );
 
-    conn.execute(&add_default_query, [])?;
+    conn.execute(&add_default_query, &[])?;
 
     // Appended rows draw their `_oxen_row_id` from this sequence so they land
     // after the file's rows in a stable order. CREATE OR REPLACE because DuckDB
     // sequences are catalog objects that survive DROP TABLE — a re-index of the
     // same db must reset the counter, not fail on the leftover sequence.
-    let next_row_id: i64 = conn.query_row(
+    let next_row_id = match conn.query_one(
         &format!("SELECT count(*) + 1 FROM {DUCKDB_DF_TABLE_NAME}"),
-        [],
-        |row| row.get(0),
-    )?;
+        &[],
+    )? {
+        Some(row) => row.i64(0)?,
+        None => return Err(DataFrameError::NoRowsFound),
+    };
     let seq_query = format!(
         "CREATE OR REPLACE SEQUENCE \"{OXEN_ROW_ID_SEQ}\" START WITH {next_row_id}; \
          ALTER TABLE {DUCKDB_DF_TABLE_NAME} ALTER COLUMN {OXEN_ROW_ID_COL} SET DEFAULT nextval('{OXEN_ROW_ID_SEQ}');"
@@ -1197,10 +1074,10 @@ pub fn index_file_with_id(
 /// `generation` as the build of the table they describe, or a new one when `None`, replacing any
 /// earlier record.
 pub(crate) fn record_index_sources(
-    conn: &duckdb::Connection,
+    conn: &TabularConn,
     generation: Option<&str>,
     file_hashes: &[MerkleHash],
-) -> Result<(), duckdb::Error> {
+) -> Result<(), TabularError> {
     let generation = generation.map_or_else(|| Uuid::new_v4().to_string(), str::to_string);
     conn.execute_batch(&format!(
         "CREATE OR REPLACE TABLE \"{INDEX_SOURCE_TABLE}\" (file_hash VARCHAR, generation VARCHAR)"
@@ -1208,7 +1085,7 @@ pub(crate) fn record_index_sources(
     for file_hash in file_hashes {
         conn.execute(
             &format!("INSERT INTO \"{INDEX_SOURCE_TABLE}\" VALUES (?, ?)"),
-            params![file_hash.to_string(), generation],
+            &[file_hash.to_string().into(), generation.as_str().into()],
         )?;
     }
     Ok(())
@@ -1218,11 +1095,11 @@ pub(crate) fn record_index_sources(
 /// generation is `generation` (`None` for one built before builds were recorded), so a table rebuilt
 /// since gets no record. Returns whether it recorded them.
 pub(crate) fn record_index_sources_on_build(
-    conn: &mut duckdb::Connection,
+    conn: &TabularConn,
     generation: Option<&str>,
     file_hashes: &[MerkleHash],
-) -> Result<bool, duckdb::Error> {
-    let tx = conn.transaction()?;
+) -> Result<bool, TabularError> {
+    let tx = engine::transaction(conn)?;
     if index_generation(&tx)?.as_deref() != generation {
         return Ok(false);
     }
@@ -1233,7 +1110,7 @@ pub(crate) fn record_index_sources_on_build(
 
 /// The build of the data frame table [`record_index_sources`] recorded, or `None` for an index
 /// built before builds were recorded.
-pub(crate) fn index_generation(conn: &duckdb::Connection) -> Result<Option<String>, duckdb::Error> {
+pub(crate) fn index_generation(conn: &TabularConn) -> Result<Option<String>, TabularError> {
     if !table_exists(conn, INDEX_SOURCE_TABLE)?
         || !get_schema(conn, INDEX_SOURCE_TABLE)?
             .fields
@@ -1242,93 +1119,98 @@ pub(crate) fn index_generation(conn: &duckdb::Connection) -> Result<Option<Strin
     {
         return Ok(None);
     }
-    conn.query_row(
-        &format!("SELECT generation FROM \"{INDEX_SOURCE_TABLE}\" LIMIT 1"),
-        [],
-        |row| row.get(0),
-    )
-    .optional()
-    .map(Option::flatten)
+    let sql = format!("SELECT generation FROM \"{INDEX_SOURCE_TABLE}\" LIMIT 1");
+    match conn.query_one(&sql, &[])? {
+        Some(row) => row.opt_text(0),
+        None => Ok(None),
+    }
 }
 
 /// The hashes [`record_index_sources`] recorded, or `None` for an index built before sources were
 /// recorded.
-pub(crate) fn index_sources(
-    conn: &duckdb::Connection,
-) -> Result<Option<Vec<MerkleHash>>, duckdb::Error> {
+pub(crate) fn index_sources(conn: &TabularConn) -> Result<Option<Vec<MerkleHash>>, TabularError> {
     if !table_exists(conn, INDEX_SOURCE_TABLE)? {
         return Ok(None);
     }
-    let mut stmt = conn.prepare(&format!("SELECT file_hash FROM \"{INDEX_SOURCE_TABLE}\""))?;
-    let hashes = stmt
-        .query_map([], |row| {
-            let hash: String = row.get(0)?;
-            hash.parse().map_err(|err: OxenError| {
-                duckdb::Error::FromSqlConversionFailure(0, duckdb::types::Type::Text, Box::new(err))
-            })
-        })?
+    let sql = format!("SELECT file_hash FROM \"{INDEX_SOURCE_TABLE}\"");
+    let hashes = first_column(conn, &sql)?
+        .iter()
+        .map(|hash| {
+            hash.parse()
+                .map_err(|err: OxenError| TabularError::Engine(err.to_string()))
+        })
         .collect::<Result<_, _>>()?;
     Ok(Some(hashes))
 }
 
-pub fn preview(conn: &duckdb::Connection, table_name: &str) -> Result<DataFrame, DataFrameError> {
+/// The first column of every row `sql` selects, which must be text.
+fn first_column(conn: &TabularConn, sql: &str) -> Result<Vec<String>, TabularError> {
+    conn.query_rows(sql, &[])?
+        .iter()
+        .map(|row| row.text(0))
+        .collect()
+}
+
+pub fn preview(conn: &TabularConn, table_name: &str) -> Result<DataFrame, DataFrameError> {
     let query = format!("SELECT * FROM {table_name} LIMIT 10");
     let df = select_raw(conn, &query)?;
     Ok(df)
 }
 
-pub fn record_batches_to_polars_df(records: Vec<RecordBatch>) -> Result<DataFrame, DataFrameError> {
-    if records.is_empty() {
-        return Ok(DataFrame::default());
-    }
-
-    let buf = {
-        let mut buf = Vec::new();
-        let mut writer = arrow::ipc::writer::FileWriter::try_new(&mut buf, &records[0].schema())?;
-
-        for batch in &records {
-            writer.write(batch)?;
-        }
-        writer.finish()?;
-        buf
-    };
-
-    let content = Cursor::new(buf);
-    let df = IpcReader::new(content).finish()?;
-
-    Ok(df)
-}
-
+#[cfg(feature = "duckdb")]
 #[cfg(test)]
 mod tests {
-    // Fixtures below open raw/foreign DuckDB databases (planting WALs, setting
+    // Fixtures below open raw/foreign databases (planting WALs, setting
     // pragmas) to exercise `get_connection`, intentionally bypassing the managed
     // `open_duckdb_connection` helper.
-    #![allow(clippy::disallowed_methods)]
-
     use crate::test;
 
     use super::*;
+
+    /// Open `path` outside the connection registry, as a second process would.
+    fn open_unregistered(path: &Path) -> Result<TabularConn, TabularError> {
+        TabularConn::open(path, open_options(OpenMode::ReadWrite))
+    }
+
+    /// The one integer `sql` selects.
+    fn scalar_i64(conn: &TabularConn, sql: &str) -> Result<i64, DataFrameError> {
+        match conn.query_one(sql, &[])? {
+            Some(row) => Ok(row.i64(0)?),
+            None => Err(DataFrameError::NoRowsFound),
+        }
+    }
+
+    /// The one string `sql` selects.
+    fn scalar_text(conn: &TabularConn, sql: &str) -> Result<String, DataFrameError> {
+        match conn.query_one(sql, &[])? {
+            Some(row) => Ok(row.text(0)?),
+            None => Err(DataFrameError::NoRowsFound),
+        }
+    }
+
+    /// Every `_oxen_row_id` in the staged table, in row order.
+    fn row_ids_ordered(conn: &TabularConn) -> Result<Vec<i64>, TabularError> {
+        conn.query_rows(
+            &format!("SELECT {OXEN_ROW_ID_COL} FROM {TABLE_NAME} ORDER BY {OXEN_ROW_ID_COL}"),
+            &[],
+        )?
+        .iter()
+        .map(|row| row.i64(0))
+        .collect()
+    }
 
     #[test]
     fn test_connections_cap_the_duckdb_thread_pool() -> Result<(), OxenError> {
         test::run_empty_dir_test(|dir| {
             let db_file = dir.join("data.db");
-            let memory_limit = |conn: &duckdb::Connection| -> Result<String, DataFrameError> {
-                Ok(
-                    conn.query_row("SELECT current_setting('memory_limit')", [], |row| {
-                        row.get(0)
-                    })?,
-                )
+            let memory_limit = |conn: &TabularConn| -> Result<String, DataFrameError> {
+                scalar_text(conn, "SELECT current_setting('memory_limit')")
             };
 
             let conn = get_connection(&db_file)?;
             conn.execute_batch("CREATE TABLE df AS SELECT 42 AS x")?;
-            let rw_threads: i64 = conn.query_row(
-                "SELECT CAST(current_setting('threads') AS BIGINT)",
-                [],
-                |row| row.get(0),
-            )?;
+            let rw_threads =
+                scalar_i64(&conn, "SELECT CAST(current_setting('threads') AS BIGINT)")?;
             assert_eq!(
                 rw_threads, DUCKDB_THREADS,
                 "read-write connections must cap the thread pool"
@@ -1345,10 +1227,9 @@ mod tests {
             // The hardened connection also sets `lock_configuration`, so this asserts
             // the cap is applied rather than rejected as locked configuration.
             let hardened = open_hardened_query_connection(&db_file)?;
-            let hardened_threads: i64 = hardened.query_row(
+            let hardened_threads = scalar_i64(
+                &hardened,
                 "SELECT CAST(current_setting('threads') AS BIGINT)",
-                [],
-                |row| row.get(0),
             )?;
             assert_eq!(
                 hardened_threads, DUCKDB_THREADS,
@@ -1404,7 +1285,7 @@ mod tests {
 
             with_hardened_query_conn(&db_file, |conn| {
                 // Reads the indexed table (coexists with the cached read-write conn).
-                let x: i64 = conn.query_row("SELECT x FROM df", [], |r| r.get(0))?;
+                let x = scalar_i64(conn, "SELECT x FROM df")?;
                 assert_eq!(x, 42);
 
                 // Refuses to read host files — and specifically because access is off,
@@ -1439,7 +1320,7 @@ mod tests {
                 })
             })?;
             with_hardened_query_conn(&db_file, |conn| {
-                let count: i64 = conn.query_row("SELECT COUNT(*) FROM df", [], |r| r.get(0))?;
+                let count = scalar_i64(conn, "SELECT COUNT(*) FROM df")?;
                 assert_eq!(
                     count, 2,
                     "hardened connection must see the newly committed row"
@@ -1511,13 +1392,13 @@ mod tests {
                         num INTEGER
                     )"
                 ),
-                [],
+                &[],
             )?;
 
             // Insert rows with duplicate 'color' values
             conn.execute(
                 &format!("INSERT INTO {TABLE_NAME} (color, num) VALUES ('red', 1), ('red', 2), ('blue', 3)"),
-                [],
+                &[],
             )?;
 
             let sql = format!("SELECT DISTINCT color FROM {TABLE_NAME}");
@@ -1542,14 +1423,14 @@ mod tests {
                         num INTEGER
                     )"
                 ),
-                [],
+                &[],
             )?;
             conn.execute(
                 &format!(
                     "INSERT INTO {TABLE_NAME} (color, num)
                      VALUES ('red', 1), ('blue', 2), ('green', 3)"
                 ),
-                [],
+                &[],
             )?;
 
             // A statement that bounds itself with FETCH keeps that bound. Pairing it with a
@@ -1594,9 +1475,9 @@ mod tests {
 
             // Create a valid database and checkpoint so data is in the main file.
             {
-                let conn = duckdb::Connection::open(&db_file)?;
-                conn.execute("CREATE TABLE t (val INTEGER)", [])?;
-                conn.execute("INSERT INTO t VALUES (99)", [])?;
+                let conn = open_unregistered(&db_file)?;
+                conn.execute("CREATE TABLE t (val INTEGER)", &[])?;
+                conn.execute("INSERT INTO t VALUES (99)", &[])?;
                 conn.execute_batch("CHECKPOINT")?;
             }
 
@@ -1606,10 +1487,10 @@ mod tests {
             std::fs::create_dir_all(&donor_dir).expect("create donor dir");
             let donor_db = donor_dir.join("donor.db");
             {
-                let conn = duckdb::Connection::open(&donor_db)?;
+                let conn = open_unregistered(&donor_db)?;
                 conn.execute_batch("PRAGMA disable_checkpoint_on_shutdown")?;
-                conn.execute("CREATE TABLE donor (x INT)", [])?;
-                conn.execute("INSERT INTO donor VALUES (1)", [])?;
+                conn.execute("CREATE TABLE donor (x INT)", &[])?;
+                conn.execute("INSERT INTO donor VALUES (1)", &[])?;
                 // Drop — pragma ensures WAL persists on disk.
             }
 
@@ -1635,8 +1516,7 @@ mod tests {
             let conn = get_connection(&db_file)?;
 
             // The checkpointed data should survive recovery.
-            let mut stmt = conn.prepare("SELECT val FROM t")?;
-            let val: i64 = stmt.query_row([], |row| row.get(0))?;
+            let val = scalar_i64(&conn, "SELECT val FROM t")?;
             assert_eq!(val, 99, "checkpointed data should survive WAL recovery");
 
             Ok(())
@@ -1712,10 +1592,10 @@ mod tests {
             // Create a database with disable_checkpoint_on_shutdown so the WAL
             // persists after close.
             {
-                let conn = duckdb::Connection::open(&db_file)?;
+                let conn = open_unregistered(&db_file)?;
                 conn.execute_batch("PRAGMA disable_checkpoint_on_shutdown")?;
-                conn.execute("CREATE TABLE wal_test (val INTEGER)", [])?;
-                conn.execute("INSERT INTO wal_test VALUES (42)", [])?;
+                conn.execute("CREATE TABLE wal_test (val INTEGER)", &[])?;
+                conn.execute("INSERT INTO wal_test VALUES (42)", &[])?;
                 // Drop — WAL should persist due to the pragma.
             }
 
@@ -1728,8 +1608,7 @@ mod tests {
             let conn = get_connection(&db_file)?;
 
             // The data must be accessible.
-            let mut stmt = conn.prepare("SELECT val FROM wal_test")?;
-            let val: i64 = stmt.query_row([], |row| row.get(0))?;
+            let val = scalar_i64(&conn, "SELECT val FROM wal_test")?;
             assert_eq!(
                 val, 42,
                 "WAL data should be preserved after checkpoint-on-open"
@@ -1777,9 +1656,9 @@ mod tests {
                     conn.execute_batch("PRAGMA disable_checkpoint_on_shutdown")?;
                     conn.execute(
                         &format!("CREATE TABLE {TABLE_NAME} (id INTEGER, name VARCHAR)"),
-                        [],
+                        &[],
                     )?;
-                    conn.execute(&format!("INSERT INTO {TABLE_NAME} VALUES (1, 'test')"), [])?;
+                    conn.execute(&format!("INSERT INTO {TABLE_NAME} VALUES (1, 'test')"), &[])?;
                     Ok(())
                 })
             })?;
@@ -1804,11 +1683,8 @@ mod tests {
 
             // Reopen WITHOUT going through recovery (no stale-WAL handling needed
             // because flush already CHECKPOINTed): data must still be present.
-            let conn = duckdb::Connection::open(&db_file)?;
-            let count: i64 =
-                conn.query_row(&format!("SELECT COUNT(*) FROM {TABLE_NAME}"), [], |r| {
-                    r.get(0)
-                })?;
+            let conn = open_unregistered(&db_file)?;
+            let count = scalar_i64(&conn, &format!("SELECT COUNT(*) FROM {TABLE_NAME}"))?;
             assert_eq!(
                 count, 1,
                 "row inserted before flush should still be readable"
@@ -1918,9 +1794,9 @@ mod tests {
                 let conn = get_connection(&db_file)?;
                 conn.execute(
                     &format!("CREATE TABLE {TABLE_NAME} (id INTEGER, name VARCHAR)"),
-                    [],
+                    &[],
                 )?;
-                conn.execute(&format!("INSERT INTO {TABLE_NAME} VALUES (1, 'test')"), [])?;
+                conn.execute(&format!("INSERT INTO {TABLE_NAME} VALUES (1, 'test')"), &[])?;
                 conn.execute_batch("CHECKPOINT")?;
             }
 
@@ -1982,10 +1858,9 @@ mod tests {
             index_file_with_id(&jsonl_path, &conn, "jsonl")?;
 
             // Grab the auto-assigned _oxen_id for row 'a'.
-            let row_id: String = conn.query_row(
+            let row_id = scalar_text(
+                &conn,
                 &format!("SELECT {OXEN_ID_COL} FROM {TABLE_NAME} WHERE name = 'a'"),
-                [],
-                |row| row.get(0),
             )?;
 
             // First write: items -> ["first"]. Build the polars DataFrame
@@ -2002,15 +1877,10 @@ mod tests {
             // depend on the column's outer DuckDB serialization (which differs
             // between JSON[] and VARCHAR[] on the way to text).
             let read_items = || -> Result<Vec<String>, OxenError> {
-                let mut stmt = conn.prepare(&format!(
-                    "SELECT unnest(items) FROM {TABLE_NAME} WHERE name = 'a'"
-                ))?;
-                let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-                let mut out = Vec::new();
-                for r in rows {
-                    out.push(r?);
-                }
-                Ok(out)
+                Ok(first_column(
+                    &conn,
+                    &format!("SELECT unnest(items) FROM {TABLE_NAME} WHERE name = 'a'"),
+                )?)
             };
 
             assert_eq!(
@@ -2135,7 +2005,7 @@ mod tests {
     /// Read the `name` column of an ordered page through the same path the
     /// workspace query uses: `SELECT * ORDER BY _oxen_row_id` via
     /// `prepare_sql`'s pagination.
-    fn read_names_ordered(conn: &duckdb::Connection) -> Result<Vec<String>, OxenError> {
+    fn read_names_ordered(conn: &TabularConn) -> Result<Vec<String>, OxenError> {
         let sql = format!("SELECT * FROM {TABLE_NAME} ORDER BY {OXEN_ROW_ID_COL}");
         let mut opts = DFOpts::empty();
         opts.page = Some(1);
@@ -2170,12 +2040,16 @@ mod tests {
             let conn = get_connection(&data_dir.join("data.db"))?;
             index_file_with_id(&jsonl_path, &conn, "jsonl")?;
 
-            let mut stmt = conn.prepare(&format!(
-                "SELECT name, {OXEN_ROW_ID_COL} FROM {TABLE_NAME} ORDER BY {OXEN_ROW_ID_COL}"
-            ))?;
-            let rows: Vec<(String, i64)> = stmt
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                .collect::<Result<_, _>>()?;
+            let rows: Vec<(String, i64)> = conn
+                .query_rows(
+                    &format!(
+                        "SELECT name, {OXEN_ROW_ID_COL} FROM {TABLE_NAME} ORDER BY {OXEN_ROW_ID_COL}"
+                    ),
+                    &[],
+                )?
+                .iter()
+                .map(|row| Ok((row.text(0)?, row.i64(1)?)))
+                .collect::<Result<_, TabularError>>()?;
             assert_eq!(
                 rows,
                 vec![
@@ -2209,10 +2083,9 @@ mod tests {
             let conn = get_connection(&data_dir.join("data.db"))?;
             index_file_with_id(&jsonl_path, &conn, "jsonl")?;
 
-            let row_id: String = conn.query_row(
+            let row_id = scalar_text(
+                &conn,
                 &format!("SELECT {OXEN_ID_COL} FROM {TABLE_NAME} WHERE name = 'a'"),
-                [],
-                |row| row.get(0),
             )?;
             let mut update_df = tabular::parse_json_to_df(&serde_json::json!({
                 "name": "a-edited"
@@ -2252,13 +2125,7 @@ mod tests {
             }))?;
             rows::append_row(&conn, &row_df_2)?;
 
-            let ids: Vec<i64> = {
-                let mut stmt = conn.prepare(&format!(
-                    "SELECT {OXEN_ROW_ID_COL} FROM {TABLE_NAME} ORDER BY {OXEN_ROW_ID_COL}"
-                ))?;
-                stmt.query_map([], |row| row.get(0))?
-                    .collect::<Result<_, _>>()?
-            };
+            let ids = row_ids_ordered(&conn)?;
             assert_eq!(ids, vec![1, 2, 3, 4], "appended rows get the next ids");
             assert_eq!(read_names_ordered(&conn)?, vec!["a", "b", "c", "d"]);
             Ok(())
@@ -2330,13 +2197,7 @@ mod tests {
                 "name": "c"
             }))?;
             rows::append_row(&conn, &row_df)?;
-            let ids: Vec<i64> = {
-                let mut stmt = conn.prepare(&format!(
-                    "SELECT {OXEN_ROW_ID_COL} FROM {TABLE_NAME} ORDER BY {OXEN_ROW_ID_COL}"
-                ))?;
-                stmt.query_map([], |row| row.get(0))?
-                    .collect::<Result<_, _>>()?
-            };
+            let ids = row_ids_ordered(&conn)?;
             assert_eq!(ids, vec![1, 2, 3], "the sequence must reset on re-index");
             Ok(())
         })
@@ -2355,13 +2216,13 @@ mod tests {
                         {OXEN_ID_COL} VARCHAR DEFAULT (uuid()::VARCHAR)
                     )"
                 ),
-                [],
+                &[],
             )?;
             conn.execute(
                 &format!(
                     "INSERT INTO {TABLE_NAME} (color) VALUES ('red'), ('green'), ('blue'), ('grey')"
                 ),
-                [],
+                &[],
             )?;
 
             // The schema probe caps the statement at one row, so a statement that

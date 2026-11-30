@@ -4,7 +4,11 @@
 
 mod atomic_file;
 pub use atomic_file::AtomicFile;
-pub(crate) use atomic_file::{AtomicFileBatch, AtomicPartsFile, sync_filesystem};
+pub(crate) use atomic_file::{AtomicFileBatch, AtomicPartsFile};
+// Only the RocksDB engine reaches for a filesystem-wide sync; every other store's commit is its
+// own durability boundary.
+#[cfg(feature = "rocksdb")]
+pub(crate) use atomic_file::sync_filesystem;
 
 use futures::StreamExt;
 use jwalk::WalkDir;

@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::core::db::dir_hashes::dir_hashes_db::dir_hash_db_path;
+use crate::core::db::dir_hashes::dir_hashes_store::dir_hash_db_path;
 use crate::core::refs::with_ref_manager;
 use crate::core::v_latest::branches::OnConflict;
 use crate::error::OxenError;
@@ -818,7 +818,7 @@ mod tests {
                 .await?;
             let server = server_repo(&repo.dirname())?;
             let dir_hashes =
-                crate::core::db::dir_hashes::dir_hashes_db::dir_hash_db_path(&server, &commit2);
+                crate::core::db::dir_hashes::dir_hashes_store::dir_hash_db_path(&server, &commit2);
             util::fs::remove_dir_all(&dir_hashes)?;
 
             // Re-advancing main to commit2 must be rejected even though its objects are all

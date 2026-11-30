@@ -4,7 +4,7 @@
 //!
 
 use crate::core;
-use crate::core::db::dir_hashes::dir_hashes_db::dir_hash_db_path_from_commit_id;
+use crate::core::db::dir_hashes::dir_hashes_store::dir_hash_db_path_from_commit_id;
 use crate::error::OxenError;
 use crate::model::User;
 use crate::model::{Commit, LocalRepository, MerkleHash};
@@ -146,7 +146,7 @@ pub async fn list_missing(
         let mut missing = HashSet::new();
         for hash in hashes {
             if !store.exists(&hash)?
-                || !dir_hash_db_path_from_commit_id(&repo, hash.to_string()).is_dir()
+                || !dir_hash_db_path_from_commit_id(&repo, &hash.to_string()).is_dir()
             {
                 missing.insert(hash);
             }
@@ -1954,7 +1954,7 @@ A: Oxen.ai
             let missing = list_missing(&repo, HashSet::from([head, unknown])).await?;
             assert_eq!(missing, HashSet::from([unknown]));
 
-            let dir_hashes = dir_hash_db_path_from_commit_id(&repo, head.to_string());
+            let dir_hashes = dir_hash_db_path_from_commit_id(&repo, &head.to_string());
             util::fs::remove_dir_all(&dir_hashes)?;
             util::fs::write_to_path(&dir_hashes, "not a directory")?;
             let missing = list_missing(&repo, HashSet::from([head])).await?;

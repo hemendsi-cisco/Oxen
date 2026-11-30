@@ -4,7 +4,9 @@ use async_trait::async_trait;
 use clap::{Command, arg};
 
 use crate::cmd::RunCmd;
-use crate::helpers::{check_remote_version, get_scheme_and_host_or_default};
+use crate::helpers::{
+    backends_from_args, check_remote_version, get_scheme_and_host_or_default, with_backend_args,
+};
 use crate::util;
 use liboxen::repositories;
 
@@ -28,7 +30,7 @@ impl RunCmd for InitCmd {
 
     fn args(&self) -> Command {
         // Setups the CLI args for the command
-        Command::new(INIT)
+        with_backend_args(Command::new(INIT))
             .about("Initializes a local repository")
             .arg(arg!([PATH] "The directory to establish the repo in. Defaults to the current directory."))
     }
@@ -50,7 +52,8 @@ impl RunCmd for InitCmd {
 
         // Initialize the repository
         let directory = util::fs::canonicalize(PathBuf::from(&path))?;
-        repositories::init::init_with_storage_config(&directory, None).await?;
+        repositories::init::init_with_storage_config(&directory, None, backends_from_args(args)?)
+            .await?;
         println!("🐂 repository initialized at: {directory:?}");
         println!("{AFTER_INIT_MSG}");
         Ok(())

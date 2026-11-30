@@ -1,7 +1,8 @@
-use crate::constants::STAGED_DIR;
-use crate::core::db;
+use crate::core::db::kv::KvEngine;
 use crate::core::oxenignore;
-use crate::core::staged::staged_db_manager::{get_staged_db_manager, get_staged_value};
+use crate::core::staged::staged_db_manager::{
+    get_staged_db_manager, get_staged_value, staged_store,
+};
 use crate::error::OxenError;
 use crate::model::merkle_tree::node::FileNode;
 use crate::model::merkle_tree::node::StagedMerkleTreeNode;
@@ -17,12 +18,10 @@ use crate::{repositories, util};
 use ignore::gitignore::Gitignore;
 use indicatif::{ProgressBar, ProgressStyle};
 use rayon::prelude::*;
-use rocksdb::{DB, IteratorMode};
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
-use std::str;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -88,16 +87,15 @@ pub async fn status_from_opts(
             .push(conflict.to_entry_merge_conflict());
     }
 
-    let Some(staged_db) = staged_db_maybe else {
+    if staged_db_maybe.is_none() {
         log::debug!("status_from_dir no staged db, returning early");
         return Ok(staged_data);
-    };
+    }
 
     // TODO: Consider moving this to the top to keep track of removed dirs and avoid unnecessary recursion with count_removed_entries
     let mut dir_entries = HashMap::new();
     for dir in opts.paths.iter() {
-        let (sub_dir_entries, _) =
-            read_staged_entries_below_path(repo, &staged_db, dir, &read_progress)?;
+        let (sub_dir_entries, _) = read_staged_entries_below_path(repo, dir, &read_progress)?;
         dir_entries.extend(sub_dir_entries);
         // log::debug!("status_from_dir dir_entries: {:?}", dir_entries);
     }
@@ -325,24 +323,16 @@ fn maybe_add_schemas(node: &FileNode, staged_data: &mut StagedData) -> Result<()
     Ok(())
 }
 
+/// Every staged entry in the repository, keyed by the directory holding it.
 pub fn read_staged_entries(
     repo: &LocalRepository,
-    db: &DB,
     read_progress: &ProgressBar,
 ) -> Result<(HashMap<PathBuf, Vec<StagedMerkleTreeNode>>, usize), OxenError> {
-    read_staged_entries_below_path(repo, db, Path::new(""), read_progress)
+    read_staged_entries_below_path(repo, Path::new(""), read_progress)
 }
 
-/// Duplicate function using staged db manager in workspaces
-pub fn read_staged_entries_with_staged_db_manager(
-    repo: &LocalRepository,
-    read_progress: &ProgressBar,
-) -> Result<(HashMap<PathBuf, Vec<StagedMerkleTreeNode>>, usize), OxenError> {
-    read_staged_entries_below_path_with_staged_db_manager(repo, Path::new(""), read_progress)
-}
-
-/// Duplicate function using staged db manager in workspaces
-pub fn read_staged_entries_below_path_with_staged_db_manager(
+/// Every staged entry at or below `start_path`, keyed by the directory holding it.
+pub fn read_staged_entries_below_path(
     repo: &LocalRepository,
     start_path: impl AsRef<Path>,
     read_progress: &ProgressBar,
@@ -351,83 +341,12 @@ pub fn read_staged_entries_below_path_with_staged_db_manager(
     staged_db_manager.read_staged_entries_below_path(start_path, read_progress)
 }
 
-pub fn read_staged_entries_below_path(
-    repo: &LocalRepository,
-    db: &DB,
-    start_path: impl AsRef<Path>,
-    read_progress: &ProgressBar,
-) -> Result<(HashMap<PathBuf, Vec<StagedMerkleTreeNode>>, usize), OxenError> {
-    let start_path = util::fs::path_relative_to_dir(start_path.as_ref(), &repo.path)?;
-    let mut total_entries = 0;
-    let iter = db.iterator(IteratorMode::Start);
-    let mut dir_entries: HashMap<PathBuf, Vec<StagedMerkleTreeNode>> = HashMap::new();
-    for item in iter {
-        match item {
-            // key = file path, value = EntryMetaData
-            Ok((key, value)) => {
-                // log::debug!("Key is {key:?}, value is {value:?}");
-                let key = str::from_utf8(&key)?;
-                let path = Path::new(key);
-                if !path.starts_with(&start_path) {
-                    continue;
-                }
-
-                // Older versions may have a corrupted StagedMerkleTreeNode that was staged
-                // Ignore these when reading the staged db
-                let entry: Result<StagedMerkleTreeNode, rmp_serde::decode::Error> =
-                    rmp_serde::from_slice(&value);
-                let Ok(entry) = entry else {
-                    log::error!("read_staged_entries error decoding {key} path: {path:?}");
-                    continue;
-                };
-                log::debug!("read_staged_entries key {key} entry: {entry} path: {path:?}");
-
-                if let EMerkleTreeNode::Directory(_) = &entry.node.node {
-                    // add the dir as a key in dir_entries
-                    log::debug!("read_staged_entries adding dir {path:?}");
-                    dir_entries.entry(path.to_path_buf()).or_default();
-                }
-
-                // add the file or dir as an entry under its parent dir
-                if let Some(parent) = path.parent() {
-                    log::debug!("read_staged_entries adding file {path:?} to parent {parent:?}");
-                    dir_entries
-                        .entry(parent.to_path_buf())
-                        .or_default()
-                        .push(entry);
-                }
-
-                total_entries += 1;
-                read_progress.set_message(format!("Found {total_entries} entries"));
-            }
-            Err(err) => {
-                log::error!("Could not get staged entry: {err}");
-            }
-        }
-    }
-
-    log::debug!(
-        "read_staged_entries dir_entries.len(): {:?}",
-        dir_entries.len()
-    );
-    if log::max_level() == log::Level::Debug {
-        for (dir, entries) in dir_entries.iter() {
-            log::debug!("commit dir_entries dir {dir:?}");
-            for entry in entries.iter() {
-                log::debug!("\tcommit dir_entries entry {entry}");
-            }
-        }
-    }
-
-    Ok((dir_entries, total_entries))
-}
-
 /// Source of staging information for the walker. The two callers have different views
-/// of the staged set: `status_from_opts` queries the staged-db RocksDB directly, and
+/// of the staged set: `status_from_opts` queries the staged store directly, and
 /// `status_from_opts_and_staged_data` already has a fully-materialized `StagedData`.
 #[derive(Clone, Copy)]
 enum StagedSource<'a> {
-    Db(&'a Option<DB>),
+    Db(&'a Option<Arc<dyn KvEngine>>),
     Data(&'a StagedData),
 }
 
@@ -443,7 +362,7 @@ impl StagedSource<'_> {
         match self {
             Self::Db(None) => Ok(None),
             Self::Db(Some(db)) => {
-                let Some(value) = get_staged_value(db, path)? else {
+                let Some(value) = get_staged_value(db.as_ref(), path)? else {
                     return Ok(None);
                 };
                 match rmp_serde::from_slice::<StagedMerkleTreeNode>(&value) {
@@ -1036,16 +955,9 @@ fn count_removed_entries(
 }
 
 // Helper functions (implement these based on your existing code)
-fn open_staged_db(repo: &LocalRepository) -> Result<Option<DB>, OxenError> {
-    let db_path = util::fs::oxen_hidden_dir(&repo.path).join(STAGED_DIR);
-    if db_path.join("CURRENT").exists() {
-        // Read the staged files from the staged db
-        let opts = db::key_val::opts::default();
-        let db: DB = DB::open_for_read_only(&opts, dunce::simplified(&db_path), true)?;
-        Ok(Some(db))
-    } else {
-        Ok(None)
-    }
+fn open_staged_db(repo: &LocalRepository) -> Result<Option<Arc<dyn KvEngine>>, OxenError> {
+    let staged_db = staged_store(&repo.path, repo.kv_backend());
+    Ok(staged_db.exists().then_some(staged_db))
 }
 
 fn get_dir_hashes(

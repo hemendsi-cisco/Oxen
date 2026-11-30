@@ -1,12 +1,11 @@
 use bytes::{Bytes, BytesMut};
 use filetime::FileTime;
 use futures::StreamExt;
-use parking_lot::{Mutex, RwLockWriteGuard};
+use parking_lot::Mutex;
 use reqwest::Client;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::HeaderValue;
 use reqwest::redirect;
-use rocksdb::DB;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::ffi::OsStr;
@@ -20,6 +19,7 @@ use url::{Host, Url};
 use zip::ZipArchive;
 
 use crate::core;
+use crate::core::db::kv::{KvRead, KvTxn};
 use crate::core::staged::staged_db_manager::{
     StagedWriteBatch, get_staged_db_manager, read_from_db, staged_entries_under,
 };
@@ -1222,25 +1222,26 @@ fn unstage_entries_under(
     committed: &HashSet<PathBuf>,
 ) -> Result<bool, OxenError> {
     let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
-    // One guard over the reads and the write: `begin_write` doesn't exclude other writers.
-    let db = staged_db_manager.lock_for_write();
-    let entries = staged_entries_under(path, &db)?;
-    if entries.is_empty() {
-        return Ok(false);
-    }
-    let mut batch = StagedWriteBatch::default();
-    for (entry_path, entry) in entries {
-        if committed.contains(&entry_path) {
-            continue;
+    // One transaction over the reads and the writes, so no other writer interleaves with them.
+    staged_db_manager.with_write(|txn| {
+        let entries = staged_entries_under(path, txn)?;
+        if entries.is_empty() {
+            return Ok(false);
         }
-        if entry.node.is_file() {
-            unindex_if_staged_table(workspace, &entry_path)?;
+        let mut batch = StagedWriteBatch::default();
+        for (entry_path, entry) in entries {
+            if committed.contains(&entry_path) {
+                continue;
+            }
+            if entry.node.is_file() {
+                unindex_if_staged_table(workspace, &entry_path)?;
+            }
+            batch.delete_entry(&entry_path);
         }
-        batch.delete_entry(&entry_path);
-    }
-    prune_empty_staged_dirs(workspace, &db, &mut batch, path)?;
-    batch.write(&db)?;
-    Ok(true)
+        prune_empty_staged_dirs(workspace, txn, &mut batch, path)?;
+        batch.write(txn)?;
+        Ok(true)
+    })
 }
 
 /// Add to `batch` deletions of the staged directory markers above `path` that name no committed
@@ -1248,7 +1249,7 @@ fn unstage_entries_under(
 /// does not create them as empty directories.
 fn prune_empty_staged_dirs(
     workspace: &Workspace,
-    db: &RwLockWriteGuard<DB>,
+    db: &dyn KvRead,
     batch: &mut StagedWriteBatch,
     path: &Path,
 ) -> Result<(), OxenError> {
@@ -1385,38 +1386,46 @@ fn mv_sync(workspace: &Workspace, path: &Path, new_path: &Path) -> Result<(), Ox
     }
 
     let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
-    // One guard from the first read to the batch write: `begin_write` doesn't exclude other
-    // writers, so a stage landing in between would be overwritten or left behind by the move.
-    let db = staged_db_manager.lock_for_write();
-    refuse_destination_under_file(workspace, new_path, |p| read_from_db(&db, p))?;
+    // Outlives the transaction, so a commit that fails after the body succeeded still moves the
+    // data frame indexes back.
+    let mut indexes = MovedIndexes::new(workspace);
+    // One transaction from the first read to the batch write, so a stage landing in between is
+    // not overwritten or left behind by the move.
+    staged_db_manager.with_write(|txn| {
+        refuse_destination_under_file(workspace, new_path, |p| read_from_db(txn, p))?;
 
-    let staged_file = match read_from_db(&db, path)? {
-        // Moving it would restore content the workspace already deleted, as edits to removed paths
-        // also refuse. A committed directory the workspace removed or moved away is staged so too.
-        Some(entry) if entry.status == StagedEntryStatus::Removed => {
-            return Err(OxenError::PathStagedForRemoval(path.to_path_buf().into()));
+        let staged_file = match read_from_db(txn, path)? {
+            // Moving it would restore content the workspace already deleted, as edits to removed
+            // paths also refuse. A committed directory the workspace removed or moved away is
+            // staged so too.
+            Some(entry) if entry.status == StagedEntryStatus::Removed => {
+                return Err(OxenError::PathStagedForRemoval(path.to_path_buf().into()));
+            }
+            Some(entry) if !entry.node.is_dir() => Some(entry.node.file()?),
+            _ => None,
+        };
+        let source_in_base =
+            repositories::tree::get_file_by_path(&workspace.base_repo, &workspace.commit, path)?;
+        let source_exists_in_base = source_in_base.is_some();
+
+        if let Some(file_node) = staged_file.or(source_in_base) {
+            refuse_destination(workspace, new_path, |p| Ok(read_from_db(txn, p)?.is_some()))?;
+            let mut batch = StagedWriteBatch::default();
+            mv_file_node(
+                &mut batch,
+                path,
+                new_path,
+                &file_node,
+                source_exists_in_base,
+            );
+            indexes.move_all(&[(path, new_path)])?;
+            return batch.write(txn);
         }
-        Some(entry) if !entry.node.is_dir() => Some(entry.node.file()?),
-        _ => None,
-    };
-    let source_in_base =
-        repositories::tree::get_file_by_path(&workspace.base_repo, &workspace.commit, path)?;
-    let source_exists_in_base = source_in_base.is_some();
 
-    if let Some(file_node) = staged_file.or(source_in_base) {
-        refuse_destination(workspace, new_path, |p| Ok(read_from_db(&db, p)?.is_some()))?;
-        let mut batch = StagedWriteBatch::default();
-        mv_file_node(
-            &mut batch,
-            path,
-            new_path,
-            &file_node,
-            source_exists_in_base,
-        );
-        return write_moving_indexes(workspace, &db, batch, &[(path, new_path)]);
-    }
-
-    mv_dir(workspace, &db, path, new_path)
+        mv_dir(workspace, txn, path, new_path, &mut indexes)
+    })?;
+    indexes.keep();
+    Ok(())
 }
 
 /// What a copy does when a file is already at its destination.
@@ -1540,40 +1549,46 @@ fn stage_copy(
     index: Option<IndexReplacement>,
 ) -> Result<Copied, OxenError> {
     let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
-    let db = staged_db_manager.lock_for_write();
-    refuse_destination_under_file(workspace, new_path, |p| read_from_db(&db, p))?;
-    let (copied, status) = match if_exists {
-        IfExists::Refuse => {
-            refuse_destination(workspace, new_path, |p| Ok(read_from_db(&db, p)?.is_some()))?;
-            (Copied::Added, StagedEntryStatus::Added)
-        }
-        IfExists::Replace => {
-            replace_destination(workspace, path, new_path, read_from_db(&db, new_path)?)?
-        }
-    };
-    // A copy that brings no index checks for one at `new_path` here, since another copy can
-    // install one there before this lock is taken, and installs under this lock too.
-    let mut index = match index {
-        None => IndexReplacement::prepare(workspace, None, new_path)?,
-        some => some,
-    };
+    // Held outside the transaction so an install can be rolled back whether the body or the
+    // commit after it failed, and so the replaced index is deleted once the lock is released.
+    let mut installed = None;
+    let copied = staged_db_manager.with_write(|txn| {
+        refuse_destination_under_file(workspace, new_path, |p| read_from_db(txn, p))?;
+        let (copied, status) = match if_exists {
+            IfExists::Refuse => {
+                refuse_destination(workspace, new_path, |p| Ok(read_from_db(txn, p)?.is_some()))?;
+                (Copied::Added, StagedEntryStatus::Added)
+            }
+            IfExists::Replace => {
+                replace_destination(workspace, path, new_path, read_from_db(txn, new_path)?)?
+            }
+        };
+        // A copy that brings no index checks for one at `new_path` here, since another copy can
+        // install one there before this lock is taken, and installs under this lock too.
+        installed = match index {
+            None => IndexReplacement::prepare(workspace, None, new_path)?,
+            some => some,
+        };
 
-    file_node.set_name(&new_path.to_string_lossy());
-    let mut batch = StagedWriteBatch::default();
-    batch.upsert_file_node(new_path, status, &file_node);
-    batch.add_parent_directories(new_path);
-    if let Some(index) = &mut index {
-        index.install()?;
-    }
-    if let Err(err) = batch.write(&db) {
-        if let Some(index) = &mut index {
-            index.restore();
+        file_node.set_name(&new_path.to_string_lossy());
+        let mut batch = StagedWriteBatch::default();
+        batch.upsert_file_node(new_path, status, &file_node);
+        batch.add_parent_directories(new_path);
+        if let Some(index) = &mut installed {
+            index.install()?;
         }
-        return Err(err);
+        batch.write(txn)?;
+        Ok(copied)
+    });
+    match copied {
+        Ok(copied) => Ok(copied),
+        Err(err) => {
+            if let Some(index) = &mut installed {
+                index.restore();
+            }
+            Err(err)
+        }
     }
-    // Released first, so deleting the replaced index doesn't hold up the workspace.
-    drop(db);
-    Ok(copied)
 }
 
 /// What copying `path` over `new_path` does there, and the copy's staged status, refusing a
@@ -1687,13 +1702,14 @@ fn mv_file_node(
 /// workspace, or both) to the same relative location under `new_path`.
 ///
 /// All or nothing: validation runs before any write, data frame indexes move next (and move back
-/// if one fails), and every staged-db change lands in one atomic batch. `db` is held throughout,
-/// so nothing called here may take the staged db lock again.
+/// if one fails), and every staged-db change lands in one atomic batch. `db` is the caller's open
+/// transaction, so nothing called here may take the staged db lock again.
 fn mv_dir(
     workspace: &Workspace,
-    db: &RwLockWriteGuard<DB>,
+    db: &mut dyn KvTxn,
     path: &Path,
     new_path: &Path,
+    indexes: &mut MovedIndexes<'_>,
 ) -> Result<(), OxenError> {
     let base_repo = &workspace.base_repo;
     let commit = &workspace.commit;
@@ -1803,47 +1819,60 @@ fn mv_dir(
         .iter()
         .map(|(p, dest, _, _)| (*p, dest.as_path()))
         .collect();
-    write_moving_indexes(workspace, db, batch, &index_moves)
+    indexes.move_all(&index_moves)?;
+    batch.write(db)
 }
 
-/// Move the data frame index of each `(source, destination)` that has one, then write `batch`. A
-/// data frame's staged edits live in its DuckDB index, keyed by path, so when either step fails the
-/// indexes already moved go back and nothing is written.
-fn write_moving_indexes(
-    workspace: &Workspace,
-    db: &RwLockWriteGuard<DB>,
-    batch: StagedWriteBatch,
-    moves: &[(&Path, &Path)],
-) -> Result<(), OxenError> {
-    let mut moved_indexes = vec![];
-    for &(path, dest) in moves {
-        match core::v_latest::workspaces::data_frames::move_index(workspace, path, dest) {
-            Ok(true) => moved_indexes.push((path, dest)),
-            Ok(false) => {}
-            Err(err) => {
-                restore_indexes(workspace, &moved_indexes);
-                return Err(err);
-            }
+/// The data frame indexes a move has relocated so far.
+///
+/// A data frame's staged edits live in its DuckDB index, keyed by path, so the index has to travel
+/// with the staged entry. Dropping this without [`Self::keep`] moves every index back, which is
+/// what makes a move all-or-nothing: the guard outlives the staged-db transaction, so a commit
+/// that fails after the body succeeded still puts the indexes back.
+struct MovedIndexes<'a> {
+    workspace: &'a Workspace,
+    moved: Vec<(PathBuf, PathBuf)>,
+}
+
+impl<'a> MovedIndexes<'a> {
+    fn new(workspace: &'a Workspace) -> Self {
+        Self {
+            workspace,
+            moved: vec![],
         }
     }
-    if let Err(err) = batch.write(db) {
-        restore_indexes(workspace, &moved_indexes);
-        return Err(err);
+
+    /// Moves the index of each `(source, destination)` that has one. The first failure moves back
+    /// what this call already moved, by way of the error path's drop.
+    fn move_all(&mut self, moves: &[(&Path, &Path)]) -> Result<(), OxenError> {
+        for &(path, dest) in moves {
+            if core::v_latest::workspaces::data_frames::move_index(self.workspace, path, dest)? {
+                self.moved.push((path.to_path_buf(), dest.to_path_buf()));
+            }
+        }
+        Ok(())
     }
-    Ok(())
+
+    /// Leaves the indexes where they were moved to, for once the move has been committed.
+    fn keep(mut self) {
+        self.moved.clear();
+    }
 }
 
-/// Best effort: move each `(source, destination)` index back to its source, newest first.
-fn restore_indexes(workspace: &Workspace, moved: &[(&Path, &Path)]) {
-    for (path, dest) in moved.iter().rev() {
-        if let Err(err) = core::v_latest::workspaces::data_frames::move_index(workspace, dest, path)
-        {
-            tracing::error!(
-                oxen.file_path = %path.display(),
-                oxen.new_file_path = %dest.display(),
-                exception.message = %err,
-                "Could not move a data frame index back after a failed move"
-            );
+impl Drop for MovedIndexes<'_> {
+    /// Best effort: moves each index back to its source, newest first.
+    fn drop(&mut self) {
+        for (path, dest) in self.moved.iter().rev() {
+            if let Err(err) =
+                core::v_latest::workspaces::data_frames::move_index(self.workspace, dest, path)
+            {
+                tracing::error!(
+                    oxen.file_path = %path.display(),
+                    oxen.new_file_path = %dest.display(),
+                    exception.message = %err,
+                    "Could not move a data frame index back after a failed move"
+                );
+            }
         }
     }
 }

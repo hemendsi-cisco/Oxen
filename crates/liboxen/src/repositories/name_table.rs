@@ -5,15 +5,19 @@
 //! record of who a repository is. A repository that records only one of the two names holds no
 //! entry and is reachable by UUID alone.
 
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::str;
+use std::sync::Arc;
 
 use bytesize::ByteSize;
 use uuid::Uuid;
 
 use crate::api::requests::RepoNew;
+use crate::core::db::RepoBackends;
+use crate::core::db::kv::backend::backend_at;
+use crate::core::db::kv::{KvBackend, KvEngine, KvEngineExt, LmdbConfig, create_kv_store};
 use crate::error::OxenError;
-use crate::lmdb::store::{LmdbSlot, LmdbStore};
 use crate::sync_dir::NAME_TABLE_DIR;
 
 pub mod seed;
@@ -26,8 +30,61 @@ const NAMES_DB_NAME: &str = "names";
 const NAME_TABLE_MAP_SIZE: ByteSize = ByteSize::gib(8);
 
 /// The directory holding the name table under `sync_dir`.
-fn name_table_dir(sync_dir: &Path) -> PathBuf {
+pub(crate) fn name_table_dir(sync_dir: &Path) -> PathBuf {
     sync_dir.join(NAME_TABLE_DIR)
+}
+
+/// The name table's env layout, which LMDB fixes when it opens.
+struct NamesLmdb;
+
+impl LmdbConfig for NamesLmdb {
+    const MAP_SIZE: ByteSize = NAME_TABLE_MAP_SIZE;
+    const DB_NAME: &'static str = NAMES_DB_NAME;
+}
+
+/// The engine a table that is not there yet is created on.
+///
+/// LMDB rather than the key-value default, because every table written before the engine was
+/// configurable is on LMDB and is read as such by [`backend_at`]. A server that wants another
+/// engine either states it in `[metadata]` before its table exists or converts the table it has.
+pub const DEFAULT_NAME_TABLE_BACKEND: KvBackend = KvBackend::Lmdb;
+
+/// The engine a name table this build creates is created on: [`DEFAULT_NAME_TABLE_BACKEND`],
+/// which is what every table written before the engine was configurable is on, falling back to
+/// an engine this build has where it lacks that one.
+pub fn default_name_table_backend() -> KvBackend {
+    if DEFAULT_NAME_TABLE_BACKEND.is_compiled() {
+        DEFAULT_NAME_TABLE_BACKEND
+    } else {
+        RepoBackends::default().key_value
+    }
+}
+
+/// The engine the name table under `sync_dir` is on: the one that wrote it, or
+/// [`DEFAULT_NAME_TABLE_BACKEND`] for a table that is not there yet.
+///
+/// Read from disk rather than from configuration because the table is one per server and every
+/// caller of [`NameTable::new`] has only the sync dir to go on. A table is therefore served on the
+/// engine that wrote it whatever the configuration later says, and changing the engine under one
+/// means converting it (`oxen-server migrate-backend --name-table <engine>`).
+pub fn name_table_backend(sync_dir: &Path) -> KvBackend {
+    name_table_backend_or(sync_dir, default_name_table_backend())
+}
+
+/// The engine the name table under `sync_dir` is on, or `default` for a table that is not there
+/// yet. The engine on disk always wins, so configuration cannot shadow a table already written.
+fn name_table_backend_or(sync_dir: &Path, default: KvBackend) -> KvBackend {
+    backend_at(&name_table_dir(sync_dir)).unwrap_or(default)
+}
+
+/// The store the name table runs on, created on its first read or write if it is not there yet.
+pub(crate) fn name_table_store(sync_dir: &Path, backend: KvBackend) -> Arc<dyn KvEngine> {
+    name_table_store_at(&name_table_dir(sync_dir), backend)
+}
+
+/// The name table at `dir` on `backend`, for a migration naming both.
+pub(crate) fn name_table_store_at(dir: &Path, backend: KvBackend) -> Arc<dyn KvEngine> {
+    create_kv_store::<NamesLmdb>(dir, backend)
 }
 
 /// Resolves `namespace`/`name` to the UUID of the repository recorded under it, and holds the
@@ -35,73 +92,104 @@ fn name_table_dir(sync_dir: &Path) -> PathBuf {
 ///
 /// Names are matched without regard to case, so `ox/Cats` and `ox/cats` are one name.
 pub struct NameTable {
-    lmdb: LmdbSlot,
+    store: Arc<dyn KvEngine>,
 }
 
 impl NameTable {
-    /// The name table under `sync_dir`, created on its first read or write if it is not there yet.
+    /// The name table under `sync_dir`, on the engine that wrote it, created on its first read or
+    /// write if it is not there yet.
     pub fn new(sync_dir: &Path) -> Self {
+        Self::on(sync_dir, name_table_backend(sync_dir))
+    }
+
+    /// The name table under `sync_dir` on `backend`, whatever engine wrote the one on disk.
+    ///
+    /// For creating a table on a chosen engine, and for a migration reading one engine's table
+    /// while writing another's. Every other caller wants [`NameTable::new`], which reads the
+    /// engine off disk.
+    pub(crate) fn on(sync_dir: &Path, backend: KvBackend) -> Self {
         NameTable {
-            lmdb: LmdbSlot::new(name_table_dir(sync_dir)),
+            store: name_table_store(sync_dir, backend),
         }
     }
 
-    /// The name table under `sync_dir`, opened now. Its env stays open for as long as this value
+    /// The name table under `sync_dir`, opened now. Its store stays open for as long as this value
     /// lives, so other handles on the same table skip opening it again.
     pub fn open(sync_dir: &Path) -> Result<Self, OxenError> {
         let table = Self::new(sync_dir);
-        table.read(|_, _| Ok::<_, OxenError>(()))?;
+        table.store.open()?;
+        Ok(table)
+    }
+
+    /// The name table under `sync_dir`, opened now, created on `backend` if it is not there yet.
+    ///
+    /// For a server to settle the engine at startup: a table already on disk is opened on the
+    /// engine that wrote it, and `backend` only decides what a first table is created on.
+    pub fn open_or_create(sync_dir: &Path, backend: KvBackend) -> Result<Self, OxenError> {
+        let table = Self::on(sync_dir, name_table_backend_or(sync_dir, backend));
+        table.store.open()?;
         Ok(table)
     }
 
     /// The UUID of the repository recorded under `namespace`/`name`.
     pub fn get(&self, namespace: &str, name: &str) -> Result<Option<Uuid>, OxenError> {
-        self.read(|db, txn| match db.get(txn, &key(namespace, name))? {
+        match self.store.get(&key(namespace, name))? {
             Some(recorded) => Ok(Some(parse_uuid(&recorded, namespace, name)?)),
             None => Ok(None),
-        })
+        }
     }
 
     /// The namespaces the table records a repository under, lowercased, in name order.
     pub(crate) fn namespaces(&self) -> Result<Vec<String>, OxenError> {
-        self.read(|db, txn| {
-            let mut namespaces: Vec<String> = vec![];
-            for key in db.iter_keys(txn)? {
-                let key = key?;
-                // The table's own entries start with NUL, which no recorded name can.
-                if key.first() == Some(&0) {
-                    continue;
+        let mut namespaces: Vec<String> = vec![];
+        let mut failed = None;
+        self.store.scan(&mut |key, _| {
+            // The table's own entries start with NUL, which no recorded name can.
+            if key.first() == Some(&0) {
+                return Ok(ControlFlow::Continue(()));
+            }
+            match namespace_in(key) {
+                Ok(namespace) => {
+                    // Keys sort by namespace first, so one namespace's entries are adjacent.
+                    if namespaces.last().map(String::as_str) != Some(namespace) {
+                        namespaces.push(namespace.to_string());
+                    }
+                    Ok(ControlFlow::Continue(()))
                 }
-                let Some(separator) = key.iter().position(|&byte| byte == b'/') else {
-                    return Err(OxenError::internal_error(format!(
-                        "Name table key {:?} holds no namespace and name",
-                        String::from_utf8_lossy(key)
-                    )));
-                };
-                let namespace = str::from_utf8(&key[..separator]).map_err(|err| {
-                    OxenError::internal_error(format!("A name table key's namespace: {err}"))
-                })?;
-                // Keys sort by namespace first, so one namespace's entries are adjacent.
-                if namespaces.last().map(String::as_str) != Some(namespace) {
-                    namespaces.push(namespace.to_string());
+                Err(err) => {
+                    failed = Some(err);
+                    Ok(ControlFlow::Break(()))
                 }
             }
-            Ok(namespaces)
-        })
+        })?;
+        match failed {
+            Some(err) => Err(err),
+            None => Ok(namespaces),
+        }
     }
 
     /// The UUIDs of the repositories recorded under `namespace`, in name order.
     pub(crate) fn uuids_in_namespace(&self, namespace: &str) -> Result<Vec<Uuid>, OxenError> {
         let prefix = key(namespace, "");
-        self.read(|db, txn| {
-            db.prefix_iter(txn, &prefix)?
-                .map(|entry| {
-                    let (key, recorded) = entry?;
-                    let name = String::from_utf8_lossy(&key[prefix.len()..]);
-                    parse_uuid(recorded, namespace, &name)
-                })
-                .collect()
-        })
+        let mut uuids = Vec::new();
+        let mut failed = None;
+        self.store.prefix_scan(&prefix, &mut |key, recorded| {
+            let name = String::from_utf8_lossy(&key[prefix.len()..]);
+            match parse_uuid(recorded, namespace, &name) {
+                Ok(uuid) => {
+                    uuids.push(uuid);
+                    Ok(ControlFlow::Continue(()))
+                }
+                Err(err) => {
+                    failed = Some(err);
+                    Ok(ControlFlow::Break(()))
+                }
+            }
+        })?;
+        match failed {
+            Some(err) => Err(err),
+            None => Ok(uuids),
+        }
     }
 
     /// Record `repo_uuid` as the repository named `namespace`/`name`, reporting whether this call
@@ -112,15 +200,15 @@ impl NameTable {
     /// [`OxenError::RepoAlreadyExists`] when another repository holds that name. The check and the
     /// write share one transaction, so of two callers claiming one name exactly one succeeds.
     pub fn claim(&self, namespace: &str, name: &str, repo_uuid: Uuid) -> Result<bool, OxenError> {
-        self.write(|db, txn| {
+        self.store.with_txn(|txn| {
             let key = key(namespace, name);
-            if let Some(recorded) = db.get(txn, &key)? {
+            if let Some(recorded) = txn.get(&key)? {
                 return match parse_uuid(&recorded, namespace, name)? {
                     holder if holder == repo_uuid => Ok(false),
                     _ => Err(already_taken(namespace, name)),
                 };
             }
-            db.put(txn, &key, repo_uuid.to_string().as_bytes())?;
+            txn.put(&key, repo_uuid.to_string().as_bytes())?;
             Ok(true)
         })
     }
@@ -128,16 +216,16 @@ impl NameTable {
     /// Release the name `repo_uuid` holds as `namespace`/`name`, so another repository may take
     /// it. Writes nothing where that name is held by a different repository, or by none.
     pub fn release(&self, namespace: &str, name: &str, repo_uuid: Uuid) -> Result<(), OxenError> {
-        self.write(|db, txn| {
+        self.store.with_txn(|txn| {
             let key = key(namespace, name);
-            if let Some(recorded) = db.get(txn, &key)? {
+            if let Some(recorded) = txn.get(&key)? {
                 let holder = parse_uuid(&recorded, namespace, name)?;
                 if holder != repo_uuid {
                     warn_held_by_another(namespace, name, holder, repo_uuid);
                     return Ok(());
                 }
             }
-            db.delete(txn, &key)?;
+            txn.delete(&key)?;
             Ok(())
         })
     }
@@ -156,9 +244,9 @@ impl NameTable {
         to_namespace: &str,
         repo_uuid: Uuid,
     ) -> Result<(), OxenError> {
-        self.write(|db, txn| {
+        self.store.with_txn(|txn| {
             let from = key(namespace, name);
-            let Some(recorded) = db.get(txn, &from)? else {
+            let Some(recorded) = txn.get(&from)? else {
                 return Ok(());
             };
             let holder = parse_uuid(&recorded, namespace, name)?;
@@ -167,11 +255,11 @@ impl NameTable {
                 return Ok(());
             }
             let to = key(to_namespace, name);
-            if to != from && db.contains(txn, &to)? {
+            if to != from && txn.get(&to)?.is_some() {
                 return Err(already_taken(to_namespace, name));
             }
-            db.delete(txn, &from)?;
-            db.put(txn, &to, &recorded)?;
+            txn.delete(&from)?;
+            txn.put(&to, &recorded)?;
             Ok(())
         })
     }
@@ -190,37 +278,40 @@ impl NameTable {
         to_name: &str,
         repo_uuid: Uuid,
     ) -> Result<(), OxenError> {
-        self.write(|db, txn| {
+        self.store.with_txn(|txn| {
             let to = key(namespace, to_name);
-            if let Some(recorded) = db.get(txn, &to)?
+            if let Some(recorded) = txn.get(&to)?
                 && parse_uuid(&recorded, namespace, to_name)? != repo_uuid
             {
                 return Err(already_taken(namespace, to_name));
             }
             let from = key(namespace, name);
             if from != to
-                && let Some(recorded) = db.get(txn, &from)?
+                && let Some(recorded) = txn.get(&from)?
             {
                 match parse_uuid(&recorded, namespace, name)? {
                     holder if holder == repo_uuid => {
-                        db.delete(txn, &from)?;
+                        txn.delete(&from)?;
                     }
                     holder => warn_held_by_another(namespace, name, holder, repo_uuid),
                 }
             }
-            db.put(txn, &to, repo_uuid.to_string().as_bytes())?;
+            txn.put(&to, repo_uuid.to_string().as_bytes())?;
             Ok(())
         })
     }
 }
 
-impl LmdbStore for NameTable {
-    const LMDB_MAP_SIZE: ByteSize = NAME_TABLE_MAP_SIZE;
-    const LMDB_DB_NAME: &'static str = NAMES_DB_NAME;
-
-    fn lmdb_slot(&self) -> &LmdbSlot {
-        &self.lmdb
-    }
+/// The namespace half of the key a repository is recorded under, lowercased as the key is.
+fn namespace_in(key: &[u8]) -> Result<&str, OxenError> {
+    let Some(separator) = key.iter().position(|&byte| byte == b'/') else {
+        return Err(OxenError::internal_error(format!(
+            "Name table key {:?} holds no namespace and name",
+            String::from_utf8_lossy(key)
+        )));
+    };
+    str::from_utf8(&key[..separator])
+        .map_err(|err| OxenError::internal_error(format!("A name table key's namespace: {err}")))
 }
 
 /// The key a repository named `namespace`/`name` is recorded under, lowercased so one name in two
@@ -398,10 +489,7 @@ mod tests {
             table.release("zoo", "eels", impostor)?;
             table.rename("zoo", "dogs", "cats", next)?;
 
-            table.write(|db, txn| {
-                db.put(txn, &key("ox", "dogs"), b"not a uuid")?;
-                Ok::<(), OxenError>(())
-            })?;
+            table.store.put(&key("ox", "dogs"), b"not a uuid")?;
             let err = table
                 .get("ox", "dogs")
                 .expect_err("a value that is not a UUID cannot resolve to a repository");
@@ -418,6 +506,39 @@ mod tests {
                 Some(next),
                 "an entry outlives the env that recorded it"
             );
+            Ok(())
+        })
+    }
+
+    /// The engine is read off the table rather than from configuration, so a table already on
+    /// disk is served on the engine that wrote it whatever a later start is configured for, and
+    /// only a table that is not there yet follows the configuration.
+    #[test]
+    fn test_the_engine_comes_off_the_table_on_disk() -> Result<(), OxenError> {
+        test::run_empty_dir_test(|sync_dir| {
+            assert_eq!(
+                name_table_backend(sync_dir),
+                DEFAULT_NAME_TABLE_BACKEND,
+                "with no table on disk the default is what a new one is created on"
+            );
+
+            let repo = uuid::Uuid::new_v4();
+            {
+                let table = NameTable::open_or_create(sync_dir, KvBackend::Redb)?;
+                table.claim("ox", "cats", repo)?;
+            }
+            assert_eq!(
+                name_table_backend(sync_dir),
+                KvBackend::Redb,
+                "a table is reported on the engine it was created on"
+            );
+
+            // Configured for another engine, but the table on disk is the one that decides, so
+            // the entry is still found rather than an empty table being created beside it.
+            let table = NameTable::open_or_create(sync_dir, KvBackend::Lmdb)?;
+            assert_eq!(table.get("ox", "cats")?, Some(repo));
+            drop(table);
+            assert_eq!(NameTable::new(sync_dir).get("ox", "cats")?, Some(repo));
             Ok(())
         })
     }

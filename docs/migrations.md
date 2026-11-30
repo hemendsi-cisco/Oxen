@@ -63,6 +63,8 @@ After restoring the sync directory from a backup or otherwise changing it behind
 oxen-server seed-name-table
 ```
 
+Pass `--config <path>` if the server runs with a config file, so a table that is not there yet is created on the engine that file names rather than on the default. `--name-table-backend <engine>` names the engine directly, for a server with no config file, and takes precedence over `--config`. The engine of a table already on disk always wins, so both are ignored where there is one. `oxen-server place-repositories-by-uuid` takes the same two arguments, for the same reason.
+
 It indexes the name every repository records and prints how many it covered. It only adds names, so a repository directory removed by hand keeps its name taken, and the command reports those names as `unclaimed`.
 
 ## Stop starting the server with `-a`
@@ -126,6 +128,40 @@ oxen-server place-repositories-by-uuid
 ```
 
 It moves each repository whose config records its `repo_uuid`, removes a namespace directory once its last repository has moved out, and prints a line for every repository it leaves where it is, saying why and what to do about it. The usual reasons are a repository with no `[identity]` section, which the [identity backfill](#record-identity-for-repositories-that-predate-it) gives one, and a name missing from the name table, which `oxen-server seed-name-table` records. Fix those and run it again until it prints `every_repository_moved=true`. A repository that has moved is left alone, so running it again is safe.
+
+## Move a server onto other storage engines
+
+**Applies to:** server. Not an upgrade step, so it has no row above — run it only when you want to change engines.
+
+`[metadata]` in the server's config decides which engine holds a repository's key-value stores and its Merkle nodes, and which engine a name table that does not exist yet is created on. Each engine writes its own on-disk format, so changing a setting converts nothing: repositories already on disk go on being served on the engines that wrote them, and a repository whose config you edit by hand is refused with HTTP 400 rather than opened.
+
+Converting what already exists is a separate step, and it needs the sync directory to itself: a store is converted by being rewritten and swapped into place, and a server still holding the old one would be reading files that no longer back anything. A running `oxen-server` holds a shared lock on its sync directory and this command takes an exclusive one, so it refuses rather than running against a live server:
+
+```
+The sync directory at "/var/oxen/data" is in use by oxen-server, and this command needs it to itself.
+```
+
+Stop every server on that directory, then run it:
+
+```bash
+oxen-server migrate-backend --key-value-backend redb --merkle-node-backend redb --name-table-backend redb
+```
+
+Each flag is optional, and a store you leave out stays on the engine it is on — `--key-value-backend redb` alone moves every repository's key-value stores and leaves its Merkle nodes and the name table untouched. `--namespace NAME` limits the run to one namespace's repositories, which leaves out the name table and the repositories placed by UUID.
+
+`--config <path>` converts onto the engines the server's own config file names, so what is already on disk ends up where that file says new repositories go:
+
+```bash
+oxen-server migrate-backend --config /etc/oxen/server.toml
+```
+
+It converts only the seams that file's `[metadata]` section actually names, so a config that sets one key moves one seam and a config with no `[metadata]` section converts nothing. The flags above override it per seam.
+
+It converts one repository at a time, records each repository's new engines in its own config once that repository is across, and prints a line for every repository it converts or fails on, ending with a summary. A repository that fails is counted and the run carries on, so one damaged repository does not strand the rest. Run it again until it prints `every_repository_converted=true`.
+
+Running it again is safe at any point, including after a crash or a `Ctrl-C`. A store already on the target engine is skipped, so a second run over a converted server reports `converted=0`; a repository converted part way keeps a config naming its old engines, which is what the next run picks up; and a store caught mid-swap is put back by the next run before it starts over. Nothing is deleted until its replacement is in place.
+
+Converting rewrites every store, so give it time and disk proportional to the repositories' metadata: each store is written beside the one it replaces before the old one is removed. Back up `$SYNC_DIR` first.
 
 ## Maintaining this page
 

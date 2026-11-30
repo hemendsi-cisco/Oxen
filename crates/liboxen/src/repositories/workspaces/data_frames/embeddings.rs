@@ -1,6 +1,5 @@
 use arrow::array::FixedSizeListArray;
 use arrow::array::{Float32Array, Float64Array, ListArray, RecordBatch};
-use duckdb;
 use polars::frame::DataFrame;
 
 use crate::config::EMBEDDING_CONFIG_FILENAME;
@@ -9,6 +8,7 @@ use crate::config::embedding_config::{EmbeddingColumn, EmbeddingStatus};
 use crate::constants::{EXCLUDE_OXEN_COLS, TABLE_NAME};
 use crate::core::db::data_frames::DataFrameError;
 use crate::core::db::data_frames::df_db::{self, with_df_db_manager};
+use crate::core::db::data_frames::engine::TabularConn;
 use crate::model::data_frame::schema::Field;
 use crate::model::{Schema, Workspace};
 use crate::opts::{EmbeddingQueryOpts, PaginateOpts};
@@ -106,15 +106,15 @@ fn perform_indexing(
     with_df_db_manager(&db_path, |manager| {
         manager.with_conn(|conn| {
             // Execute VSS commands separately
-            conn.execute("INSTALL vss;", [])?;
-            conn.execute("LOAD vss;", [])?;
-            conn.execute("SET hnsw_enable_experimental_persistence = true;", [])?;
+            conn.execute("INSTALL vss;", &[])?;
+            conn.execute("LOAD vss;", &[])?;
+            conn.execute("SET hnsw_enable_experimental_persistence = true;", &[])?;
 
             // Convert column type
             let sql =
                 format!("ALTER TABLE df ALTER COLUMN {column_name} TYPE FLOAT[{vector_length}];");
             log::debug!("Updating column type: {sql}");
-            conn.execute(&sql, [])?;
+            conn.execute(&sql, &[])?;
             Ok(())
         })
     })?;
@@ -182,8 +182,7 @@ fn get_embedding_length(
             let schema = df_db::get_schema(conn, TABLE_NAME)?;
             let column = canonical_column(&schema, column)?;
             let sql = format!("SELECT \"{column}\" FROM {TABLE_NAME} LIMIT 1");
-            let result_set: Vec<RecordBatch> = conn.prepare(&sql)?.query_arrow([])?.collect();
-            Ok(result_set)
+            Ok(conn.query_batches(&sql, &[])?)
         })
     })?;
     let Some(item) = result_set.first() else {
@@ -258,7 +257,7 @@ fn canonical_column(schema: &Schema, column: &str) -> Result<String, DataFrameEr
 /// semantically-invalid query (unknown column) passes parsing and fails at
 /// bind time, and a bind failure can escape DuckDB's C API as an uncaught C++
 /// exception that aborts the whole server process instead of surfacing as a
-/// `duckdb::Error`. No DuckDB-side probe is safe for this (EXPLAIN aborts the
+/// `TabularError`. No DuckDB-side probe is safe for this (EXPLAIN aborts the
 /// same way), so the check has to run on the parsed AST.
 fn validate_where_clause_columns(schema: &Schema, query: &str) -> Result<(), DataFrameError> {
     let sql = format!("SELECT * FROM {TABLE_NAME} WHERE {query}");
@@ -302,7 +301,7 @@ fn validate_where_clause_columns(schema: &Schema, query: &str) -> Result<(), Dat
 }
 
 pub fn embedding_from_query(
-    conn: &duckdb::Connection,
+    conn: &TabularConn,
     workspace: &Workspace,
     path: &Path,
     query: &EmbeddingQueryOpts,
@@ -316,7 +315,7 @@ pub fn embedding_from_query(
 
     let sql = format!("SELECT \"{column}\" FROM {TABLE_NAME} WHERE {query}");
     log::debug!("Executing: {sql}");
-    let result_set: Vec<RecordBatch> = conn.prepare(&sql)?.query_arrow([])?.collect();
+    let result_set = conn.query_batches(&sql, &[])?;
     // log::debug!("Result set: {:?}", result_set);
 
     // Read the vector length from the file we wrote in the index function
@@ -395,7 +394,7 @@ pub fn similarity_query(
 
 /// Version of similarity_query that accepts a connection to avoid deadlock issues
 pub fn similarity_query_with_conn(
-    conn: &duckdb::Connection,
+    conn: &TabularConn,
     workspace: &Workspace,
     opts: &EmbeddingQueryOpts,
     exclude_cols: bool,
@@ -431,7 +430,7 @@ pub fn nearest_neighbors(
 
     let vector_length = embedding.len();
     let similarity_column = "similarity";
-    let (result_set, mut schema) = with_df_db_manager(&db_path, |manager| {
+    let (df, mut schema) = with_df_db_manager(&db_path, |manager| {
         manager.with_conn(|conn| {
             let schema = df_db::get_schema(conn, TABLE_NAME)?;
             // `column` is user input embedded in the SQL below: validate it
@@ -463,39 +462,31 @@ pub fn nearest_neighbors(
             // Print just the first 50 characters of the query
             log::debug!("Executing similarity query: {}", sql);
 
-            let result_set: Vec<RecordBatch> = conn.prepare(&sql)?.query_arrow([])?.collect();
-            Ok((result_set, schema))
+            Ok((conn.query_df(&sql, &[])?, schema))
         })
     })?;
     log::debug!("Similarity query took: {:?}", start.elapsed());
 
     schema.fields.push(Field::new(similarity_column, "f32"));
 
-    let start = std::time::Instant::now();
-    log::debug!("Serializing similarity query to Polars");
-    let df = df_db::record_batches_to_polars_df(result_set)?;
-    log::debug!(
-        "Serializing similarity query to Polars took: {:?}",
-        start.elapsed()
-    );
     Ok(df)
 }
 
 /// Helper function that contains the common logic for executing similarity queries
 fn execute_similarity_query(
-    conn: &duckdb::Connection,
+    conn: &TabularConn,
     sql: &str,
     similarity_column: &str,
-) -> Result<(Vec<RecordBatch>, Schema), DataFrameError> {
-    let result_set: Vec<RecordBatch> = conn.prepare(sql)?.query_arrow([])?.collect();
+) -> Result<(DataFrame, Schema), DataFrameError> {
+    let df = conn.query_df(sql, &[])?;
     let mut schema = df_db::get_schema(conn, TABLE_NAME)?;
     schema.fields.push(Field::new(similarity_column, "f32"));
-    Ok((result_set, schema))
+    Ok((df, schema))
 }
 
 /// Version of query that accepts a connection to avoid deadlock issues
 pub fn query_with_conn(
-    conn: &duckdb::Connection,
+    conn: &TabularConn,
     workspace: &Workspace,
     opts: &EmbeddingQueryOpts,
 ) -> Result<DataFrame, DataFrameError> {
@@ -519,16 +510,9 @@ pub fn query_with_conn(
 
     // Time the query
     let start = std::time::Instant::now();
-    let (result_set, _schema) = execute_similarity_query(conn, &sql, &similarity_column)?;
+    let (df, _schema) = execute_similarity_query(conn, &sql, &similarity_column)?;
     log::debug!("Similarity query took: {:?}", start.elapsed());
 
-    let start = std::time::Instant::now();
-    log::debug!("Serializing similarity query to Polars");
-    let df = df_db::record_batches_to_polars_df(result_set)?;
-    log::debug!(
-        "Serializing similarity query to Polars took: {:?}",
-        start.elapsed()
-    );
     Ok(df)
 }
 
@@ -558,18 +542,11 @@ pub fn query(
     log::debug!("Executing similarity query: {}", &sql[..50]);
     // Time the query
     let start = std::time::Instant::now();
-    let (result_set, _schema) = with_df_db_manager(&db_path, |manager| {
+    let (df, _schema) = with_df_db_manager(&db_path, |manager| {
         manager.with_conn(|conn| execute_similarity_query(conn, &sql, &similarity_column))
     })?;
     log::debug!("Similarity query took: {:?}", start.elapsed());
 
-    let start = std::time::Instant::now();
-    log::debug!("Serializing similarity query to Polars");
-    let df = df_db::record_batches_to_polars_df(result_set)?;
-    log::debug!(
-        "Serializing similarity query to Polars took: {:?}",
-        start.elapsed()
-    );
     Ok(df)
 }
 

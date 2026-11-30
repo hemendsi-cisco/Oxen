@@ -3,10 +3,10 @@
 //! Enumeration for all errors that can occur in the oxen library
 //!
 
+use arrow::error::ArrowError;
 use aws_sdk_s3::error::BuildError;
 use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use aws_smithy_runtime_api::client::result::SdkError;
-use duckdb::arrow::error::ArrowError;
 use http::Uri;
 use polars::prelude::PolarsError;
 use std::fmt::Write;
@@ -21,7 +21,11 @@ use crate::api::requests::RepoNew;
 use crate::command::migrate::Direction;
 use crate::config::repository_config::RepoConfigError;
 use crate::core::db::data_frames::DataFrameError;
+use crate::core::db::data_frames::engine::TabularError;
+use crate::core::db::kv::{KvBackend, KvError};
+use crate::core::db::merkle_node::MerkleNodeBackend;
 use crate::core::db::merkle_node::merkle_node_db::MerkleDbError;
+#[cfg(feature = "lmdb")]
 use crate::lmdb::LmdbLayerError;
 use crate::model::MerkleHash;
 use crate::model::ParsedResource;
@@ -393,6 +397,39 @@ pub enum OxenError {
     )]
     MerkleNodesOnFilesystem(PathBuf),
 
+    /// A repository whose key-value metadata stores were written by an engine other than the one
+    /// its config now records. Opening it on the configured engine would read as a repository
+    /// with no branches and nothing staged, so it is refused instead.
+    #[error(
+        "The repository at {path:?} records the {configured} key-value backend, but its metadata stores were written by {found}."
+    )]
+    KeyValueBackendMismatch {
+        path: PathBuf,
+        configured: KvBackend,
+        found: KvBackend,
+    },
+
+    /// No engine can read another's node files, so a repo whose configured merkle node backend is
+    /// not the one its nodes are on would read as a repo with an empty tree; it is refused instead.
+    #[error(
+        "The repository at {path:?} records the {configured} merkle node backend, but its nodes were written by {found}."
+    )]
+    MerkleNodeBackendMismatch {
+        path: PathBuf,
+        configured: MerkleNodeBackend,
+        found: MerkleNodeBackend,
+    },
+
+    #[error(
+        "The sync directory at {sync_dir:?} is in use by {held_by}, and this command needs it to itself."
+    )]
+    SyncDirBusy { sync_dir: PathBuf, held_by: String },
+
+    #[error(
+        "Transferring dir hashes for the repository at {path:?} copies the key-value store's own files, which only the rocksdb backend can read, but the repository is on {backend}."
+    )]
+    DirHashTransferUnsupportedBackend { path: PathBuf, backend: KvBackend },
+
     #[error("Unknown migration: {0}")]
     UnknownMigration(String),
 
@@ -512,8 +549,14 @@ pub enum OxenError {
 
     /// An error from the reusable low-level LMDB layer (`crate::lmdb`). Kept as its own enum so
     /// the layer's `heed::Error` payloads stay out of this top-level type; see `LmdbLayerError`.
+    #[cfg(feature = "lmdb")]
     #[error(transparent)]
     LmdbLayer(#[from] LmdbLayerError),
+
+    /// An error from the key-value engine layer (`crate::core::db::kv`). Kept as its own enum so
+    /// each engine's native error type stays out of this top-level type; see `KvError`.
+    #[error(transparent)]
+    Kv(#[from] KvError),
 
     //
     // Schema
@@ -587,14 +630,6 @@ pub enum OxenError {
         path: PathBuf,
         expected: MerkleHash,
         actual: MerkleHash,
-    },
-
-    /// Failed to open the refs RocksDB database at the given path.
-    #[error("Failed to open refs database {path:?}: {source}")]
-    RefsDbOpenFailed {
-        path: PathBuf,
-        #[source]
-        source: rocksdb::Error,
     },
 
     /// Tried to create or rename to a branch name that already exists.
@@ -687,11 +722,12 @@ pub enum OxenError {
 
     /// Wraps any error we encounter from interacting with RocksDB.
     #[error("Database error: {0}")]
+    #[cfg(feature = "rocksdb")]
     DB(#[from] rocksdb::Error),
 
-    /// Wraps any error we encounter from interacting with DuckDB.
+    /// Wraps any error the tabular engine reports, a build compiled without one included.
     #[error("Query error: {0}")]
-    DUCKDB(#[from] duckdb::Error),
+    Tabular(#[from] TabularError),
 
     /// Wraps any error we encounter from interacting with environment variables.
     #[error("Environment variable error: {0}")]
@@ -1031,8 +1067,13 @@ impl OxenError {
             IO(io_err) if io_err.kind() == PermissionDenied => {
                 "Check file permissions and try again."
             }
-            DB(_) | ArrowError(_) | RmpDecodeError(_) => {
+            #[cfg(feature = "rocksdb")]
+            DB(_) => "This is an internal error. Run with RUST_LOG=debug for more details.",
+            ArrowError(_) | RmpDecodeError(_) => {
                 "This is an internal error. Run with RUST_LOG=debug for more details."
+            }
+            Kv(KvError::NotCompiled { .. }) => {
+                "Use a build of oxen that has the engine, or convert the repository with `oxen-server migrate-backend` from a build that has both."
             }
             WorkspaceStagedDbCorrupted { .. } => {
                 "Recreate the workspace: `oxen workspace delete <id>` then re-create it."
@@ -1050,6 +1091,18 @@ impl OxenError {
             }
             MerkleNodesOnFilesystem(_) => {
                 "Run `oxen migrate up merkle_nodes_to_lmdb <path>` with Oxen 0.61.1 to move the repository onto LMDB, then retry with this version."
+            }
+            KeyValueBackendMismatch { .. } => {
+                "Set `key_value_backend` in the repository's `.oxen/config.toml` to the backend its stores are already on, or re-clone the repository on the backend you want."
+            }
+            MerkleNodeBackendMismatch { .. } => {
+                "Set `merkle_node_backend` in the repository's `.oxen/config.toml` to the backend its nodes are already on, or re-clone the repository on the backend you want."
+            }
+            DirHashTransferUnsupportedBackend { .. } => {
+                "Push and pull carry dir hashes as rocksdb files. Use the rocksdb `key_value_backend` for a repository that syncs with a remote."
+            }
+            SyncDirBusy { .. } => {
+                "Stop whatever is using the sync directory and run this again. Every oxen-server serving it has to be stopped first."
             }
             S3BackendMissingServerOpts => {
                 "Set `[storage] s3_bucket = \"<your-bucket>\"` in the server's config TOML and restart oxen-server."
@@ -1167,6 +1220,10 @@ impl OxenError {
             OxenError::RepoUuidTaken(_) => true,
             OxenError::UnknownRemoteResponseStatus(_) => true,
             OxenError::MerkleNodesOnFilesystem(_) => true,
+            OxenError::KeyValueBackendMismatch { .. } => true,
+            OxenError::MerkleNodeBackendMismatch { .. } => true,
+            OxenError::DirHashTransferUnsupportedBackend { .. } => true,
+            OxenError::SyncDirBusy { .. } => true,
             OxenError::TabularFileMissingMetadata(_) => true,
             OxenError::InvalidDataFrameParam { .. } => true,
             OxenError::InvalidFileType(_)
@@ -1179,6 +1236,9 @@ impl OxenError {
             OxenError::InvalidRepoName(_) | OxenError::InvalidNamespaceName(_) => true,
             OxenError::VersionUploadRefused(_) => true,
             OxenError::GzipTooLarge { .. } => true,
+            // A build with no tabular engine does not grow one between attempts.
+            OxenError::Tabular(TabularError::NotCompiled)
+            | OxenError::DataFrameError(DataFrameError::Tabular(TabularError::NotCompiled)) => true,
             // A malformed file or an unsatisfiable query reads the same way every time. Only the
             // IO case can resolve on its own.
             OxenError::PolarsError(_) | OxenError::DataFrameError(DataFrameError::Polars(_)) => {

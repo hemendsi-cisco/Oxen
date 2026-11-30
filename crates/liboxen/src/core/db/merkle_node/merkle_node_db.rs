@@ -186,7 +186,10 @@ pub enum MerkleDbError {
     #[error("Error writing to a node or children file: {0}")]
     Io(#[from] std::io::Error),
     #[error("LMDB merkle node store error: {0}")]
+    #[cfg(feature = "lmdb")]
     Lmdb(#[from] crate::lmdb::LmdbLayerError),
+    #[error("Merkle node store error: {0}")]
+    Kv(#[from] crate::core::db::kv::KvError),
     #[error("Cannot encode a Merkle node: {0}")]
     Encode(#[from] rmp_serde::encode::Error),
     #[error("Cannot decode a Merkle node: {0}")]
@@ -357,6 +360,10 @@ pub(crate) struct MerkleNodeDB {
     flushed: bool,
     /// Decoded `node` blob; `Some` only in read-only mode.
     lookup: Option<MerkleNodeLookup>,
+    /// `children` blob read alongside the `node` blob, which [`Self::map`] uses instead of going
+    /// back to the store. `Some` only for a read-only db opened by
+    /// [`Self::open_read_only_with_children`].
+    children: Option<Bytes>,
     /// Running length of `children_buf`, written into each child's lookup entry.
     data_offset: u64,
 }
@@ -388,6 +395,25 @@ impl MerkleNodeDB {
         hash: &MerkleHash,
     ) -> Result<Self, MerkleDbError> {
         let node_bytes = store.read_node(hash)?;
+        Self::read_only_from(store, hash, node_bytes, None)
+    }
+
+    /// Opens the node at `hash` with its `children` blob already in hand, so a caller that goes on
+    /// to call [`Self::map`] reads both blobs under one view of the store.
+    pub(crate) fn open_read_only_with_children(
+        store: Arc<dyn MerkleNodeStore>,
+        hash: &MerkleHash,
+    ) -> Result<Self, MerkleDbError> {
+        let (node_bytes, children) = store.read_node_and_children(hash)?;
+        Self::read_only_from(store, hash, node_bytes, Some(children))
+    }
+
+    fn read_only_from(
+        store: Arc<dyn MerkleNodeStore>,
+        hash: &MerkleHash,
+        node_bytes: Bytes,
+        children: Option<Bytes>,
+    ) -> Result<Self, MerkleDbError> {
         let lookup = MerkleNodeLookup::deserialize(node_bytes)?;
         let dtype = MerkleTreeNodeType::from_u8(lookup.data_type)?;
         // A zero parent id round-trips as `Some(MerkleHash::new(0))`, matching the historical
@@ -403,6 +429,7 @@ impl MerkleNodeDB {
             children_buf: None,
             flushed: true,
             lookup: Some(lookup),
+            children,
             data_offset: 0,
         })
     }
@@ -422,6 +449,7 @@ impl MerkleNodeDB {
             children_buf: Some(BytesMut::new()),
             flushed: false,
             lookup: None,
+            children: None,
             data_offset: 0,
         };
         db.write_node(node, parent_id)?;
@@ -539,7 +567,10 @@ impl MerkleNodeDB {
         let parent_id = MerkleTreeNode::deserialize_id(&lookup.data, data_type)
             .map_err(|err| classify_decode_failure(data_type, node_id, &lookup.data, err))?;
 
-        let children_bytes = self.store.read_children(&self.node_id)?;
+        let children_bytes = match self.children.take() {
+            Some(children) => children,
+            None => self.store.read_children(&self.node_id)?,
+        };
         // log::debug!("Loading merkle node db map got {} bytes", children_bytes.len());
 
         let mut ret: Vec<(MerkleHash, MerkleTreeNode)> =

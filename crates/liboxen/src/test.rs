@@ -12,6 +12,7 @@ use crate::core;
 use crate::core::df::duckdb_setup;
 use crate::core::v_latest::commits::remove_commit_count_db_from_cache_with_children;
 use crate::error::OxenError;
+#[cfg(feature = "lmdb")]
 use crate::lmdb;
 #[cfg(test)]
 use crate::model::RepoIdentity;
@@ -41,10 +42,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::Mutex;
+#[cfg(feature = "lmdb")]
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(feature = "lmdb")]
+use std::time::Instant;
 use tokio::time::{sleep, timeout};
 use tracing::level_filters::LevelFilter;
+#[cfg(feature = "lmdb")]
 use walkdir::WalkDir;
 
 pub const DEFAULT_TEST_HOST: &str = "localhost:3000";
@@ -1326,6 +1331,15 @@ fn should_cleanup() -> bool {
 /// fails the `rmdir` with `ENOTEMPTY`). A background pass can hold an env after the call that
 /// started it returned, so a caller that has dropped every handle of its own can still see one.
 pub fn assert_no_live_lmdb_envs(dir: &Path) {
+    // With no LMDB layer compiled, no env can be open, so there is nothing to wait out.
+    #[cfg(not(feature = "lmdb"))]
+    let _ = dir;
+    #[cfg(feature = "lmdb")]
+    live_lmdb_envs_drain(dir);
+}
+
+#[cfg(feature = "lmdb")]
+fn live_lmdb_envs_drain(dir: &Path) {
     const TIMEOUT: Duration = Duration::from_secs(30);
     const POLL_INTERVAL: Duration = Duration::from_millis(2);
 
@@ -1358,7 +1372,7 @@ pub fn maybe_cleanup_repo(repo_dir: &Path) -> Result<(), OxenError> {
     core::staged::remove_from_cache_with_children(repo_dir)?;
     core::refs::ref_manager::remove_from_cache_with_children(repo_dir)?;
     core::db::data_frames::df_db::remove_df_db_from_cache_with_children(repo_dir)?;
-    core::db::dir_hashes::dir_hashes_db::remove_from_cache_with_children(repo_dir)?;
+    core::db::dir_hashes::dir_hashes_store::remove_from_cache_with_children(repo_dir);
     core::workspaces::workspace_name_index::remove_from_cache_with_children(repo_dir);
     remove_commit_count_db_from_cache_with_children(repo_dir);
 

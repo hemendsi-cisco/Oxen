@@ -10,6 +10,7 @@ use crate::constants::{MAX_QUERYABLE_ROWS, OXEN_COLS, OXEN_ROW_ID_COL, TABLE_NAM
 use crate::constants::{MODS_DIR, OXEN_HIDDEN_DIR};
 use crate::core;
 use crate::core::db::data_frames::df_db::{with_df_db_manager, with_hardened_query_conn};
+use crate::core::db::data_frames::engine::Value;
 use crate::core::db::data_frames::{DataFrameError, df_db};
 use crate::core::df::sql;
 use crate::error::OxenError;
@@ -20,7 +21,6 @@ use crate::opts::DFOpts;
 use crate::{repositories, util};
 
 use crate::core::db::data_frames::columns::polar_insert_column;
-use duckdb::arrow::array::RecordBatch;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
@@ -381,7 +381,7 @@ pub async fn from_directory(
     let mut df = with_df_db_manager(&db_path, |manager| {
         manager.with_conn(|conn| {
             // Create initial table with just file_path column
-            conn.execute("CREATE TABLE file_listing (file_path VARCHAR);", [])?;
+            conn.execute("CREATE TABLE file_listing (file_path VARCHAR);", &[])?;
 
             // Insert file paths using bulk insert
             if !file_paths.is_empty() {
@@ -394,12 +394,9 @@ pub async fn from_directory(
                 let bulk_insert_sql =
                     format!("INSERT INTO file_listing (file_path) VALUES {values_clause}");
 
-                let params: Vec<&dyn duckdb::ToSql> = file_paths
-                    .iter()
-                    .map(|path| path as &dyn duckdb::ToSql)
-                    .collect();
+                let params: Vec<Value> = file_paths.iter().map(Value::from).collect();
 
-                conn.execute(&bulk_insert_sql, params.as_slice())?;
+                conn.execute(&bulk_insert_sql, &params)?;
             }
 
             // Add each extra column using the existing function
@@ -408,9 +405,7 @@ pub async fn from_directory(
             }
 
             // Get the final DataFrame
-            let sql_query = "SELECT * FROM file_listing";
-            let result_set: Vec<RecordBatch> = conn.prepare(sql_query)?.query_arrow([])?.collect();
-            df_db::record_batches_to_polars_df(result_set)
+            Ok(conn.query_df("SELECT * FROM file_listing", &[])?)
         })
     })?;
 
@@ -768,7 +763,7 @@ mod tests {
                 // so it must be rebuilt.
                 with_df_db_manager(&db_path, |manager| {
                     manager.with_conn(|conn| {
-                        conn.execute(&format!("DROP TABLE \"{INDEX_META_TABLE}\""), [])?;
+                        conn.execute(&format!("DROP TABLE \"{INDEX_META_TABLE}\""), &[])?;
                         Ok(())
                     })
                 })?;
@@ -784,7 +779,7 @@ mod tests {
                     manager.with_conn(|conn| {
                         conn.execute(
                             &format!("ALTER TABLE \"{TABLE_NAME}\" DROP COLUMN \"{OXEN_ID_COL}\""),
-                            [],
+                            &[],
                         )?;
                         Ok(())
                     })
@@ -991,10 +986,10 @@ mod tests {
                         for col in ["file", "label", "min_x", "min_y", "width", "height"] {
                             conn.execute(
                                 &format!("ALTER TABLE \"{TABLE_NAME}\" DROP COLUMN \"{col}\""),
-                                [],
+                                &[],
                             )?;
                         }
-                        conn.execute(&format!("DROP TABLE \"{INDEX_META_TABLE}\""), [])?;
+                        conn.execute(&format!("DROP TABLE \"{INDEX_META_TABLE}\""), &[])?;
                         Ok(())
                     })
                 })?;
@@ -1981,7 +1976,7 @@ mod tests {
                 assert!(
                     matches!(
                         err,
-                        Some(OxenError::DataFrameError(DataFrameError::DuckDb(_)))
+                        Some(OxenError::DataFrameError(DataFrameError::Tabular(_)))
                     ),
                     "a column the frame lacks, got {err:?}"
                 );

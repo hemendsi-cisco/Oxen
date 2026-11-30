@@ -4616,7 +4616,6 @@ dependencies = [
  "opentelemetry-appender-tracing",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
- "os_path",
  "page_size",
  "par-stream",
  "parking_lot",
@@ -4626,6 +4625,7 @@ dependencies = [
  "qsv-sniffer",
  "rand 0.10.3",
  "rayon",
+ "redb",
  "regex",
  "reqwest 0.13.5",
  "rmp-serde",
@@ -5676,16 +5676,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "os_path"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "360a6ecb129f544ba5ae18776ca8779cf3cf979c8133e9eefe9464ea74741f6b"
-dependencies = [
- "regex",
- "serde",
-]
-
-[[package]]
 name = "outref"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5771,7 +5761,6 @@ dependencies = [
  "percent-encoding",
  "polars",
  "regex",
- "rocksdb",
  "sanitize-filename",
  "sentry",
  "sentry-actix",
@@ -7429,6 +7418,15 @@ checksum = "76009fbe0614077fc1a2ce255e3a1881a2e3a3527097d5dc6d8212c585e7e38b"
 dependencies = [
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "redb"
+version = "5.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "11175cc688ba1b9d3cec4fe582fd82cb97e2a82e28ccc8101b7b8030a8003280"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

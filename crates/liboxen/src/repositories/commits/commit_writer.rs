@@ -5,9 +5,7 @@ use std::path::Path;
 
 use indicatif::{ProgressBar, ProgressStyle};
 use parking_lot::Mutex;
-use rocksdb::DB;
 use std::path::PathBuf;
-use std::str;
 use std::sync::LazyLock;
 use std::time::Duration;
 use std::time::Instant;
@@ -18,11 +16,9 @@ use crate::constants::DEFAULT_BRANCH_NAME;
 use crate::constants::MERGE_HEAD_FILE;
 use crate::constants::ORIG_HEAD_FILE;
 use crate::constants::{HEAD_FILE, STAGED_DIR};
-use crate::core::db;
-use crate::core::db::key_val::str_val_db;
 use crate::core::db::merkle_node::MerkleNodeDB;
 use crate::core::refs::with_ref_manager;
-use crate::core::v_latest::index::CommitMerkleTree;
+use crate::core::staged::staged_db_manager;
 use crate::core::v_latest::status;
 use crate::error::OxenError;
 use crate::model::MerkleHash;
@@ -37,40 +33,14 @@ use crate::model::merkle_tree::node::dir_node::DirNodeOpts;
 use crate::model::merkle_tree::node::vnode::VNodeOpts;
 use crate::model::{Commit, LocalRepository, StagedEntryStatus};
 
+use crate::core::db::dir_hashes::dir_hashes_store::DirHashes;
+use crate::core::v_latest::index::CommitMerkleTree;
 use crate::util::hasher;
 use crate::util::progress_bar::FinishOnDropProgressBar;
 use crate::{repositories, util};
 
 use crate::model::merkle_tree::node::MerkleTreeNode;
 use crate::model::merkle_tree::node::{CommitNode, DirNode};
-
-/// Persist one path→hash entry into a commit's dir_hash_db.
-///
-/// Keys are canonicalized to forward slashes so a directory is looked up by the same path on
-/// every platform, keeping a Windows client (which writes `\` separators into `PathBuf`) and
-/// a Linux server agreeing on directory keys. A trailing separator is dropped, so `dir/` and
-/// `dir` are one key rather than two entries a later commit can disagree on.
-fn put_dir_hash(dir_hash_db: &DB, path: &Path, hash: &MerkleHash) -> Result<(), OxenError> {
-    match path.to_str() {
-        Some(path_str) => str_val_db::put(
-            dir_hash_db,
-            util::fs::to_unix_str(path_str).trim_end_matches('/'),
-            &hash.to_string(),
-        )?,
-        None => log::error!("Failed to convert path to string: {path:?}"),
-    }
-    Ok(())
-}
-
-fn put_dir_hashes(
-    dir_hash_db: &DB,
-    dir_hashes: &HashMap<PathBuf, MerkleHash>,
-) -> Result<(), OxenError> {
-    for (path, hash) in dir_hashes {
-        put_dir_hash(dir_hash_db, path, hash)?;
-    }
-    Ok(())
-}
 
 /// The commit ids this process is writing, each with the path of the repository it is writing in.
 static COMMIT_IDS_IN_FLIGHT: LazyLock<Mutex<HashSet<(PathBuf, MerkleHash)>>> =
@@ -169,15 +139,8 @@ pub(crate) fn commit_with_cfg(
     let start_time = Instant::now();
     let message = message.as_ref();
 
-    // Read the staged files from the staged db
-    let opts = db::key_val::opts::default();
-    let staged_db_path = util::fs::oxen_hidden_dir(&repo.path).join(STAGED_DIR);
-    log::debug!("commit_with_cfg staged db path: {staged_db_path:?}");
-    let staged_db: DB = DB::open(&opts, dunce::simplified(&staged_db_path))?;
-
     // Read all the staged entries
-    let (dir_entries, total_changes) =
-        status::read_staged_entries(repo, &staged_db, commit_progress_bar)?;
+    let (dir_entries, total_changes) = status::read_staged_entries(repo, commit_progress_bar)?;
     commit_progress_bar.set_message(format!("Committing {total_changes} changes"));
 
     log::debug!("got dir entries: {:?}", dir_entries.len());
@@ -200,10 +163,12 @@ pub(crate) fn commit_with_cfg(
     let maybe_branch_name = branch.map(|b| b.name);
     let commit = commit_dir_entries_new(repo, dir_entries, &new_commit)?;
 
-    // Clear the staged db
-    let staged_db_path = staged_db.path().to_owned();
-    drop(staged_db);
-    util::fs::remove_dir_all(staged_db_path)?;
+    // Clear the staged db, waiting for the shared handle to drain so the directory is not removed
+    // out from under a caller still reading it.
+    let staged_db_path = util::fs::oxen_hidden_dir(&repo.path).join(STAGED_DIR);
+    staged_db_manager::close_staged_db(&repo.path)?;
+    util::fs::remove_dir_all(&staged_db_path)?;
+    staged_db_manager::remove_from_cache_with_children(&repo.path)?;
 
     // Write HEAD file and update branch
     let head_path = util::fs::oxen_hidden_dir(&repo.path).join(HEAD_FILE);
@@ -301,11 +266,8 @@ pub(crate) fn commit_dir_entries_with_parents(
         timestamp,
     })?;
 
-    let opts = db::key_val::opts::default();
     let commit_id_string = format!("{commit_id}").to_string();
-    let dir_hash_db_path =
-        CommitMerkleTree::dir_hash_db_path_from_commit_id(repo, &commit_id_string);
-    let dir_hash_db: DB = DB::open(&opts, dunce::simplified(&dir_hash_db_path))?;
+    let dir_hash_db = DirHashes::open(repo, &commit_id_string);
 
     let (dir_hashes, parent_id) = match &maybe_head_commit {
         Some(commit) => (
@@ -315,7 +277,7 @@ pub(crate) fn commit_dir_entries_with_parents(
         None => (HashMap::new(), None),
     };
 
-    put_dir_hashes(&dir_hash_db, &dir_hashes)?;
+    dir_hash_db.put_all(&dir_hashes)?;
 
     let mut commit_db = MerkleNodeDB::open_read_write(repo.merkle_node_store(), &node, parent_id)?;
     write_commit_entries(
@@ -387,11 +349,8 @@ pub fn commit_dir_entries_new(
         timestamp,
     })?;
 
-    let opts = db::key_val::opts::default();
     let commit_id_string = format!("{commit_id}").to_string();
-    let dir_hash_db_path =
-        CommitMerkleTree::dir_hash_db_path_from_commit_id(repo, &commit_id_string);
-    let dir_hash_db: DB = DB::open(&opts, dunce::simplified(&dir_hash_db_path))?;
+    let dir_hash_db = DirHashes::open(repo, &commit_id_string);
 
     let (dir_hashes, parent_id) = match &maybe_head_commit {
         Some(commit) => (
@@ -401,7 +360,7 @@ pub fn commit_dir_entries_new(
         None => (HashMap::new(), None),
     };
 
-    put_dir_hashes(&dir_hash_db, &dir_hashes)?;
+    dir_hash_db.put_all(&dir_hashes)?;
 
     let mut commit_db = MerkleNodeDB::open_read_write(repo.merkle_node_store(), &node, parent_id)?;
 
@@ -522,18 +481,15 @@ pub fn commit_dir_entries(
         timestamp,
     })?;
 
-    let opts = db::key_val::opts::default();
     let commit_id_string = format!("{commit_id}").to_string();
-    let dir_hash_db_path =
-        CommitMerkleTree::dir_hash_db_path_from_commit_id(repo, &commit_id_string);
-    let dir_hash_db: DB = DB::open(&opts, dunce::simplified(&dir_hash_db_path))?;
+    let dir_hash_db = DirHashes::open(repo, &commit_id_string);
 
     let dir_hashes = match &maybe_head_commit {
         Some(commit) => CommitMerkleTree::dir_hashes(repo, commit)?,
         None => HashMap::new(),
     };
 
-    put_dir_hashes(&dir_hash_db, &dir_hashes)?;
+    dir_hash_db.put_all(&dir_hashes)?;
 
     let mut commit_db = MerkleNodeDB::open_read_write(repo.merkle_node_store(), &node, None)?;
     write_commit_entries(
@@ -865,7 +821,7 @@ fn write_commit_entries(
     repo: &LocalRepository,
     commit_id: MerkleHash,
     commit_db: &mut MerkleNodeDB,
-    dir_hash_db: &DB,
+    dir_hash_db: &DirHashes,
     dir_hashes: &HashMap<PathBuf, MerkleHash>,
     entries: &HashMap<PathBuf, (Vec<EntryVNode>, Vec<StagedMerkleTreeNode>)>,
 ) -> Result<(), OxenError> {
@@ -876,7 +832,7 @@ fn write_commit_entries(
     commit_db.add_child(&dir_node)?;
     total_written += 1;
 
-    put_dir_hash(dir_hash_db, &root_path, dir_node.hash())?;
+    dir_hash_db.put(&root_path, *dir_node.hash())?;
     let dir_db =
         MerkleNodeDB::open_read_write(repo.merkle_node_store(), &dir_node, Some(commit_id))?;
     let mut maybe_dir_db = Some(dir_db);
@@ -904,7 +860,7 @@ fn write_commit_entries(
 /// The `entries` are staged files. This removes every directory that is staged for removal
 /// from the supplied `dir_hash_db`.
 fn cache_invalidate_dir_hash_db<'a>(
-    dir_hash_db: &DB,
+    dir_hash_db: &DirHashes,
     entries: impl Iterator<Item = &'a Vec<StagedMerkleTreeNode>>,
 ) -> Result<(), OxenError> {
     for removed_children in entries {
@@ -912,14 +868,11 @@ fn cache_invalidate_dir_hash_db<'a>(
             if child.status == StagedEntryStatus::Removed
                 && let EMerkleTreeNode::Directory(dir_node) = &child.node.node
             {
+                // `name()` is already the full relative path (e.g. "annotations/train"),
+                // so it is the directory to remove as-is.
                 let child_path = PathBuf::from(dir_node.name());
-                // `child_path` already contains the full relative path
-                // (e.g., "annotations/train"), so use it directly as the key
-                let path_str = util::fs::to_unix_str(&child_path);
-                // Spelled as `put_dir_hash` writes keys, without a trailing separator.
-                let path_str = path_str.trim_end_matches('/');
-                log::debug!("deleting removed dir hash: {path_str}");
-                str_val_db::delete(dir_hash_db, path_str)?;
+                log::debug!("deleting removed dir hash: {child_path:?}");
+                dir_hash_db.delete(&child_path)?;
             }
         }
     }
@@ -931,7 +884,7 @@ fn r_create_dir_node(
     repo: &LocalRepository,
     commit_id: MerkleHash,
     maybe_dir_db: &mut Option<MerkleNodeDB>,
-    dir_hash_db: &DB,
+    dir_hash_db: &DirHashes,
     dir_hashes: &HashMap<PathBuf, MerkleHash>,
     entries: &HashMap<PathBuf, (Vec<EntryVNode>, Vec<StagedMerkleTreeNode>)>,
     path: impl AsRef<Path>,
@@ -1030,7 +983,7 @@ fn r_create_dir_node(
                         dir_node
                     };
 
-                    put_dir_hash(dir_hash_db, &dir_path, dir_node.hash())?;
+                    dir_hash_db.put(&dir_path, *dir_node.hash())?;
                 }
                 EMerkleTreeNode::File(file_node) => {
                     let mut file_node = file_node.clone();
@@ -1330,11 +1283,11 @@ fn commit_timestamp(repo_path: &Path) -> OffsetDateTime {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::test;
     use std::collections::HashSet;
     use std::path::Path;
 
-    use crate::core::v_latest::index::CommitMerkleTree;
     use crate::error::OxenError;
     use crate::model::MerkleHash;
     use crate::opts::RmOpts;

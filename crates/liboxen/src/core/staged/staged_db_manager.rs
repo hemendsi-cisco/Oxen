@@ -1,22 +1,26 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::{BTreeSet, HashSet};
-use std::num::NonZeroUsize;
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::path::PathBuf;
 use std::str;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::thread::sleep;
 
+use bytes::Bytes;
 use indicatif::ProgressBar;
-use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
+use parking_lot::Mutex;
 use rmp_serde::Serializer;
-use rocksdb::{DB, DBPinnableSlice, Direction, IteratorMode, WriteBatch};
 use serde::Serialize;
+
+use bytesize::ByteSize;
 
 use crate::constants::STAGED_DIR;
 use crate::core::db;
-use crate::core::db::weak_cache::WeakDbCache;
+use crate::core::db::kv::{
+    KvBackend, KvEngine, KvEngineExt, KvError, KvRead, KvTxn, LmdbConfig, backend, create_kv_store,
+};
 use crate::error::OxenError;
 use crate::model::LocalRepository;
 use crate::model::StagedEntryStatus;
@@ -25,29 +29,31 @@ use crate::model::merkle_tree::node::{
 };
 use crate::util;
 
-// How many repositories keep their staged database open after their last caller drops it.
-const WARM_STAGED_DBS: NonZeroUsize = NonZeroUsize::new(64).unwrap();
+/// This repository's staged store directory.
+pub(crate) fn staged_dir(repository_path: &Path) -> PathBuf {
+    util::fs::oxen_hidden_dir(repository_path).join(STAGED_DIR)
+}
 
-// Registry of open staged DB handles, keyed by `.oxen/staged` dir. An in-use handle is never
-// evicted, so every caller for one directory shares the handle that compound read-modify-write
-// sequences rely on. [`remove_from_cache_with_children`] drops entries whatever their state: a
-// caller still holding one keeps RocksDB's per-directory `LOCK`, and the next opener collides with
-// it for as long as that caller lives. [`close_staged_db`] waits for the handle to drain rather
-// than orphaning it.
-static STAGED_DBS: LazyLock<WeakDbCache<RwLock<DB>>> =
-    LazyLock::new(|| WeakDbCache::new(WARM_STAGED_DBS));
+/// What LMDB fixes when it opens the staged store. `oxen add` stages one entry per file, so the
+/// map is sized like the Merkle node store's rather than like one of the small indexes.
+struct StagedLmdb;
 
-/// Closes this repository's staged DB so its directory can be removed, blocking briefly while
+impl LmdbConfig for StagedLmdb {
+    const MAP_SIZE: ByteSize = ByteSize::gib(16);
+    const DB_NAME: &'static str = "staged";
+}
+
+/// Closes this repository's staged store so its directory can be removed, blocking briefly while
 /// other callers drop their handles. Callers that only want the entries gone want
 /// [`StagedDBManager::remove_unchanged`], which keeps the shared handle open.
 ///
 /// Errors when a handle is still open once the wait runs out, keeping the registry entry so later
 /// callers go on sharing that handle. Leave the directory in place until a later close succeeds.
-pub(crate) fn close_staged_db(repository_path: impl AsRef<Path>) -> Result<(), OxenError> {
-    let staged_dir = util::fs::oxen_hidden_dir(repository_path).join(STAGED_DIR);
+pub(crate) fn close_staged_db(repository_path: &Path) -> Result<(), OxenError> {
+    let staged_dir = staged_dir(repository_path);
     let mut attempts = 0;
     loop {
-        if STAGED_DBS.close(&staged_dir) {
+        if backend::close(&staged_dir) {
             return Ok(());
         }
         attempts += 1;
@@ -63,8 +69,8 @@ pub(crate) fn close_staged_db(repository_path: impl AsRef<Path>) -> Result<(), O
 
 /// Drops the registry entries and warm handles under `repository_path`. A handle a caller still
 /// holds stays open and closes on its last drop.
-pub fn remove_from_cache_with_children(repository_path: impl AsRef<Path>) -> Result<(), OxenError> {
-    STAGED_DBS.forget_prefix(repository_path.as_ref());
+pub fn remove_from_cache_with_children(repository_path: &Path) -> Result<(), OxenError> {
+    backend::forget_prefix(repository_path);
     Ok(())
 }
 
@@ -73,17 +79,17 @@ pub(crate) struct StagedSnapshot(HashMap<String, u128>);
 
 #[derive(Clone)]
 pub struct StagedDBManager {
-    staged_db: Arc<RwLock<DB>>,
+    staged_db: Arc<dyn KvEngine>,
     repository: LocalRepository,
 }
 
-/// Returns a [`StagedDBManager`] to access RocksDB for the given repository.
+/// Returns a [`StagedDBManager`] to access the staged store for the given repository.
 ///
-/// Every concurrent caller for the same repo receives the same shared `Arc<RwLock<DB>>`
+/// Every concurrent caller for the same repo receives the same shared handle
 /// on the staged DB for as long as at least one `StagedDBManager` stays alive. You should
-/// **drop the manager as soon as you are done with it** — the underlying RocksDB closes on
-/// the last drop, so holding a manager keeps the DB open (and its per-directory `LOCK`
-/// file held) longer than necessary.
+/// **drop the manager as soon as you are done with it** — the underlying store closes on
+/// the last drop, so holding a manager keeps the store open (and its per-directory lock
+/// held) longer than necessary.
 ///
 /// **In async contexts**, ensure the manager is dropped before any `.await` points to avoid
 /// holding the database handle across suspension points.
@@ -128,35 +134,31 @@ pub struct StagedDBManager {
 /// # Ok::<(), liboxen::error::OxenError>(())
 /// ```
 pub fn get_staged_db_manager(repository: &LocalRepository) -> Result<StagedDBManager, OxenError> {
-    let staged_db_dir = util::fs::oxen_hidden_dir(&repository.path).join(STAGED_DIR);
-    let staged_db = open_staged_db(&staged_db_dir)?;
+    let staged_db = staged_store(&repository.path, repository.kv_backend());
+    // Opened here rather than on first use, so holding a manager holds the store open, which is
+    // what lets a caller block a concurrent close for as long as it keeps one.
+    staged_db.open()?;
     Ok(StagedDBManager {
         staged_db,
         repository: repository.clone(),
     })
 }
 
-/// Return the shared staged-DB handle for `staged_db_dir`, opening it when no live handle exists.
-/// A cache hit does no filesystem work.
-fn open_staged_db(staged_db_dir: &Path) -> Result<Arc<RwLock<DB>>, OxenError> {
-    STAGED_DBS.get_or_open(staged_db_dir, || {
-        util::fs::create_dir_all(staged_db_dir)?;
-        let opts = db::key_val::opts::default();
-        db::open_with_lock_retry(|| DB::open(&opts, dunce::simplified(staged_db_dir)))
-            .map(RwLock::new)
-            .map_err(staged_db_open_failed)
-    })
+/// The staged store for a repository. Opening is deferred to the first read or write, and every
+/// concurrent caller for one directory shares a handle.
+pub(crate) fn staged_store(repository_path: &Path, backend: KvBackend) -> Arc<dyn KvEngine> {
+    staged_store_at(&staged_dir(repository_path), backend)
 }
 
-fn staged_db_open_failed(source: rocksdb::Error) -> OxenError {
-    log::error!("Failed to open staged db: {source}");
-    OxenError::basic_str(format!("Failed to open staged db: {source}"))
+/// The staged store at `dir` on `backend`, for a migration naming both.
+pub(crate) fn staged_store_at(dir: &Path, backend: KvBackend) -> Arc<dyn KvEngine> {
+    create_kv_store::<StagedLmdb>(dir, backend)
 }
 
 /// Deletes the staged entry of each ancestor directory of `paths`, which are relative to the
 /// repository, that has nothing staged under it.
 pub(crate) fn delete_empty_staged_ancestors(
-    staged_db: &DB,
+    txn: &mut dyn KvTxn,
     paths: &[PathBuf],
 ) -> Result<(), OxenError> {
     let dirs: BTreeSet<&Path> = paths
@@ -164,33 +166,32 @@ pub(crate) fn delete_empty_staged_ancestors(
         .flat_map(|path| path.ancestors().skip(1))
         .collect();
     let mut unstaged_dirs = HashSet::new();
-    let mut batch = WriteBatch::default();
     // Paths under a directory sort right after it, and visiting in reverse empties children first
     for dir in dirs.into_iter().rev() {
         let key = dir.to_string_lossy();
         let mut is_staged = false;
         let mut has_staged_child = false;
         // Every key under `dir` begins with its key, as do siblings such as `dir.csv`
-        for entry in staged_db.iterator(IteratorMode::From(key.as_bytes(), Direction::Forward)) {
-            let (entry_key, _) = entry?;
-            if !entry_key.starts_with(key.as_bytes()) {
-                break;
-            }
-            let path = Path::new(str::from_utf8(&entry_key)?);
+        txn.prefix_scan(key.as_bytes(), &mut |entry_key, _| {
+            let key = str::from_utf8(entry_key).map_err(|err| KvError::Read(Box::new(err)))?;
+            let path = Path::new(key);
             if path == dir {
                 is_staged = true;
             } else if path.starts_with(dir) && !unstaged_dirs.contains(path) {
                 has_staged_child = true;
-                break;
+                return Ok(ControlFlow::Break(()));
             }
-        }
+            Ok(ControlFlow::Continue(()))
+        })?;
         if is_staged && !has_staged_child {
             tracing::debug!(oxen.file_path = %dir.display(), "Unstaging an empty staged directory");
-            batch.delete(key.as_bytes());
             unstaged_dirs.insert(dir);
         }
     }
-    staged_db.write(batch)?;
+    // The scans above borrow the transaction, so the deletions are applied once they are done.
+    for dir in unstaged_dirs {
+        txn.delete(dir.to_string_lossy().as_bytes())?;
+    }
     Ok(())
 }
 
@@ -210,7 +211,7 @@ fn serialize_staged_node(node: &StagedMerkleTreeNode) -> Result<Vec<u8>, OxenErr
 /// The entry staged at `path` under `normalize_key`'s form, the key `StagedDBManager` writes. An
 /// entry the CLI's `oxen add` or `oxen rm` wrote is found only through [`get_staged_value`].
 pub(crate) fn read_from_db(
-    db: &DB,
+    db: &dyn KvRead,
     path: &Path,
 ) -> Result<Option<StagedMerkleTreeNode>, OxenError> {
     let key = normalize_key(path);
@@ -230,22 +231,32 @@ fn decode_staged_node(key: &str, data: &[u8]) -> Result<StagedMerkleTreeNode, Ox
 /// The staged entries at and under `path`, which is relative to the repository.
 pub(crate) fn staged_entries_under(
     path: &Path,
-    staged_db: &DB,
+    staged_db: &dyn KvRead,
 ) -> Result<Vec<(PathBuf, StagedMerkleTreeNode)>, OxenError> {
     let key = path.to_string_lossy();
     let mut entries = Vec::new();
+    let mut failed = None;
     // Every key under `path` begins with its key, as do siblings such as `path.csv`
-    for entry in staged_db.iterator(IteratorMode::From(key.as_bytes(), Direction::Forward)) {
-        let (entry_key, value) = entry?;
-        if !entry_key.starts_with(key.as_bytes()) {
-            break;
-        }
-        let entry_path = PathBuf::from(str::from_utf8(&entry_key)?);
+    staged_db.prefix_scan(key.as_bytes(), &mut |entry_key, value| {
+        let entry_key = str::from_utf8(entry_key).map_err(|err| KvError::Read(Box::new(err)))?;
+        let entry_path = PathBuf::from(entry_key);
         if entry_path.starts_with(path) {
-            entries.push((entry_path, rmp_serde::from_slice(&value)?));
+            match rmp_serde::from_slice(value) {
+                Ok(node) => entries.push((entry_path, node)),
+                // Decoding is the caller's concern, not the store's, so it ends the scan and is
+                // reported once the borrow of `entries` is released.
+                Err(err) => {
+                    failed = Some(err);
+                    return Ok(ControlFlow::Break(()));
+                }
+            }
         }
+        Ok(ControlFlow::Continue(()))
+    })?;
+    match failed {
+        Some(err) => Err(err.into()),
+        None => Ok(entries),
     }
-    Ok(entries)
 }
 
 /// Staged-db writes collected in memory and applied together by [`Self::write`], so a concurrent
@@ -303,7 +314,7 @@ impl StagedWriteBatch {
     /// The staged entries at and under `path`, as they will read once this batch is written.
     pub(crate) fn entries_under(
         &self,
-        db: &RwLockWriteGuard<DB>,
+        db: &dyn KvRead,
         path: &Path,
     ) -> Result<Vec<(PathBuf, StagedMerkleTreeNode)>, OxenError> {
         let mut entries: BTreeMap<PathBuf, StagedMerkleTreeNode> =
@@ -325,17 +336,15 @@ impl StagedWriteBatch {
         Ok(entries.into_iter().collect())
     }
 
-    /// Apply every write in this batch atomically, under a guard from
-    /// [`StagedDBManager::lock_for_write`].
-    pub(crate) fn write(self, db: &RwLockWriteGuard<DB>) -> Result<(), OxenError> {
-        let mut write_batch = WriteBatch::default();
+    /// Apply every write in this batch, inside the transaction
+    /// [`StagedDBManager::with_write`] runs the caller's body in.
+    pub(crate) fn write(self, txn: &mut dyn KvTxn) -> Result<(), OxenError> {
         for (key, value) in self.ops {
             match value {
-                Some(node) => write_batch.put(key.as_bytes(), serialize_staged_node(&node)?),
-                None => write_batch.delete(key.as_bytes()),
+                Some(node) => txn.put(key.as_bytes(), &serialize_staged_node(&node)?)?,
+                None => txn.delete(key.as_bytes())?,
             }
         }
-        db.write(write_batch)?;
         Ok(())
     }
 }
@@ -343,28 +352,33 @@ impl StagedWriteBatch {
 /// The value staged at `path`, or `None` when nothing is. The CLI's `oxen add` and `oxen rm` key
 /// an entry by the platform's path string and `StagedDBManager` by `normalize_key`'s form, which
 /// differ on Windows below the repository root, so an entry under either key is found.
-pub(crate) fn get_staged_value<'a>(
-    db: &'a DB,
-    path: &Path,
-) -> Result<Option<DBPinnableSlice<'a>>, OxenError> {
+pub(crate) fn get_staged_value(db: &dyn KvRead, path: &Path) -> Result<Option<Bytes>, OxenError> {
     let platform_key = path.to_string_lossy();
-    if let Some(value) = db.get_pinned(platform_key.as_bytes())? {
+    if let Some(value) = db.get(platform_key.as_bytes())? {
         return Ok(Some(value));
     }
     // The two forms differ only where the platform's form has a backslash
     if !platform_key.contains('\\') {
         return Ok(None);
     }
-    Ok(db.get_pinned(normalize_key(path).as_bytes())?)
+    Ok(db.get(normalize_key(path).as_bytes())?)
 }
 
 impl StagedDBManager {
-    /// Take the staged db's write lock, for a read-plan-write sequence that other writers must not
-    /// interleave with. Read under it with [`staged_entries_under`] and [`read_from_db`], and write
-    /// with [`StagedWriteBatch::write`]. Calling any method of this manager before the guard drops
-    /// deadlocks.
-    pub(crate) fn lock_for_write(&self) -> RwLockWriteGuard<'_, DB> {
-        self.staged_db.write()
+    /// Run a read-plan-write sequence that other writers must not interleave with, committing
+    /// every write in `body` together or, when it fails, none of them.
+    ///
+    /// Read inside `body` with [`staged_entries_under`] and [`read_from_db`], passing the
+    /// transaction, and write through it or with [`StagedWriteBatch::write`]. `body` must not call
+    /// another method of this manager, which would wait on the transaction it is already inside.
+    pub(crate) fn with_write<R, E>(
+        &self,
+        body: impl FnOnce(&mut dyn KvTxn) -> Result<R, E>,
+    ) -> Result<R, E>
+    where
+        E: From<KvError>,
+    {
+        self.staged_db.with_txn(body)
     }
 
     /// Upsert a file node to the staged db
@@ -378,9 +392,7 @@ impl StagedDBManager {
             status,
             node: MerkleTreeNode::from_file(file_node.clone()),
         };
-        // Get a write lock on the db
-        let db_w = self.staged_db.write();
-        self.upsert_staged_node(relative_path, &staged_file_node, Some(&db_w))?;
+        self.upsert_staged_node(relative_path, &staged_file_node)?;
 
         Ok(Some(staged_file_node))
     }
@@ -390,23 +402,10 @@ impl StagedDBManager {
         &self,
         path: impl AsRef<Path>,
         staged_node: &StagedMerkleTreeNode,
-        db_w: Option<&parking_lot::RwLockWriteGuard<DB>>,
     ) -> Result<(), OxenError> {
         let key = normalize_key(&path);
-        let mut buf = Vec::new();
-        staged_node
-            .serialize(&mut Serializer::new(&mut buf))
-            .map_err(|e| OxenError::basic_str(e.to_string()))?;
-
-        match db_w {
-            Some(write_guard) => {
-                write_guard.put(key.as_bytes(), buf)?;
-            }
-            None => {
-                let db_w = self.staged_db.write();
-                db_w.put(key.as_bytes(), buf)?;
-            }
-        }
+        self.staged_db
+            .put(key.as_bytes(), &serialize_staged_node(staged_node)?)?;
         Ok(())
     }
 
@@ -427,19 +426,18 @@ impl StagedDBManager {
         F: FnOnce(Option<StagedMerkleTreeNode>) -> Result<StagedMerkleTreeNode, OxenError>,
     {
         let key = normalize_key(path);
-        let db_w = self.staged_db.write();
-        let current = db_w
-            .get(key.as_bytes())?
-            .map(|data| rmp_serde::from_slice(&data))
-            .transpose()
-            .map_err(|e| OxenError::basic_str(format!("Failed to deserialize staged data: {e}")))?;
-        let updated = modify(current)?;
-        let mut buf = Vec::new();
-        updated
-            .serialize(&mut Serializer::new(&mut buf))
-            .map_err(|e| OxenError::basic_str(e.to_string()))?;
-        db_w.put(key.as_bytes(), buf)?;
-        Ok(updated)
+        self.with_write(|txn| {
+            let current = txn
+                .get(key.as_bytes())?
+                .map(|data| rmp_serde::from_slice(&data))
+                .transpose()
+                .map_err(|e| {
+                    OxenError::basic_str(format!("Failed to deserialize staged data: {e}"))
+                })?;
+            let updated = modify(current)?;
+            txn.put(key.as_bytes(), &serialize_staged_node(&updated)?)?;
+            Ok(updated)
+        })
     }
 
     /// Apply a user edit to the staged node at `path`, atomically as
@@ -479,71 +477,109 @@ impl StagedDBManager {
         &self,
         staged_nodes: &HashMap<PathBuf, StagedMerkleTreeNode>,
     ) -> Result<(), OxenError> {
-        let db_w = self.staged_db.write();
-        for (key, staged_node) in staged_nodes.iter() {
-            self.upsert_staged_node(key, staged_node, Some(&db_w))?;
-        }
-        Ok(())
+        // Write-only, so it needs no read overlay: the whole map lands in one atomic batch.
+        self.staged_db.with_batch(|batch| {
+            for (path, staged_node) in staged_nodes.iter() {
+                batch.put(
+                    normalize_key(path).as_bytes(),
+                    &serialize_staged_node(staged_node)?,
+                );
+            }
+            Ok::<_, OxenError>(())
+        })
     }
 
     /// Delete an entry from the staged db
-    /// If db_w is provided, use that write lock; otherwise acquire a new one
-    pub fn delete_entry_with_lock(
-        &self,
-        path: impl AsRef<Path>,
-        db_w: Option<&parking_lot::RwLockWriteGuard<DB>>,
-    ) -> Result<(), OxenError> {
-        let key = normalize_key(&path);
-
-        match db_w {
-            Some(write_guard) => {
-                write_guard.delete(key.as_bytes())?;
-            }
-            None => {
-                let db_w = self.staged_db.write();
-                db_w.delete(key.as_bytes())?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Delete an entry from the staged db (convenience method)
     pub fn delete_entry(&self, path: impl AsRef<Path>) -> Result<(), OxenError> {
-        self.delete_entry_with_lock(path, None)
+        self.staged_db.delete(normalize_key(&path).as_bytes())?;
+        Ok(())
     }
 
     /// Delete the entry staged at `path`, relative to the repository, and the entry of each
     /// ancestor directory that then has nothing staged under it.
     pub(crate) fn delete_entry_and_empty_ancestors(&self, path: &Path) -> Result<(), OxenError> {
-        let db = self.staged_db.write();
-        db.delete(normalize_key(path).as_bytes())?;
-        delete_empty_staged_ancestors(&db, &[path.to_path_buf()])
+        self.with_write(|txn| {
+            txn.delete(normalize_key(path).as_bytes())?;
+            delete_empty_staged_ancestors(txn, &[path.to_path_buf()])
+        })
     }
 
     /// Delete each entry in `snapshot` whose staged value is still the one the snapshot read,
     /// keeping any entry staged or restaged since then along with the directory entries above it.
     /// A concurrent reader sees either all of the deletions or none of them.
     pub(crate) fn remove_unchanged(&self, snapshot: &StagedSnapshot) -> Result<(), OxenError> {
-        let db = self.staged_db.write();
-        let mut unchanged = Vec::new();
-        let mut kept_ancestors = HashSet::new();
-        for item in db.iterator(IteratorMode::Start) {
-            let (key, value) = item?;
-            let key = str::from_utf8(&key).map_err(|e| OxenError::basic_str(e.to_string()))?;
-            if snapshot.0.get(key) == Some(&util::hasher::hash_buffer_128bit(&value)) {
-                unchanged.push(key.to_string());
-            } else {
-                kept_ancestors.extend(Path::new(key).ancestors().skip(1).map(Path::to_path_buf));
+        self.with_write(|txn| {
+            let mut unchanged = Vec::new();
+            let mut kept_ancestors = HashSet::new();
+            txn.scan(&mut |key, value| {
+                let key = str::from_utf8(key).map_err(|err| KvError::Read(Box::new(err)))?;
+                if snapshot.0.get(key) == Some(&util::hasher::hash_buffer_128bit(value)) {
+                    unchanged.push(key.to_string());
+                } else {
+                    kept_ancestors
+                        .extend(Path::new(key).ancestors().skip(1).map(Path::to_path_buf));
+                }
+                Ok(ControlFlow::Continue(()))
+            })?;
+            // The scan borrows the transaction, so the deletions follow it.
+            for key in unchanged {
+                if !kept_ancestors.contains(Path::new(&key)) {
+                    txn.delete(key.as_bytes())?;
+                }
             }
-        }
-        let mut batch = WriteBatch::default();
-        for key in unchanged {
-            if !kept_ancestors.contains(Path::new(&key)) {
-                batch.delete(key);
+            Ok::<_, OxenError>(())
+        })
+    }
+
+    /// Stage `file_node` at `relative_path`, together with an `Added` marker for each of its
+    /// ancestor directories that nothing has staged yet, in one atomic write.
+    ///
+    /// One write rather than one per entry: a commit is a durable write on every engine, so
+    /// staging a file five directories deep one entry at a time costs six of them.
+    pub fn upsert_file_node_with_parents(
+        &self,
+        relative_path: &Path,
+        status: StagedEntryStatus,
+        file_node: &FileNode,
+        seen_dirs: &Arc<Mutex<HashSet<PathBuf>>>,
+    ) -> Result<StagedMerkleTreeNode, OxenError> {
+        let staged_file_node = StagedMerkleTreeNode {
+            status,
+            node: MerkleTreeNode::from_file(file_node.clone()),
+        };
+
+        // Claimed before the write, as `add_directory` claims the one it writes, so a concurrent
+        // staging of a sibling file does not write the same markers again.
+        let dirs: Vec<PathBuf> = {
+            let mut seen_dirs = seen_dirs.lock();
+            relative_path
+                .ancestors()
+                .skip(1)
+                .filter(|dir| seen_dirs.insert(dir.to_path_buf()))
+                .map(Path::to_path_buf)
+                .collect()
+        };
+
+        self.staged_db.with_batch(|batch| {
+            batch.put(
+                normalize_key(relative_path).as_bytes(),
+                &serialize_staged_node(&staged_file_node)?,
+            );
+            for dir in &dirs {
+                let dir_entry = StagedMerkleTreeNode {
+                    status: StagedEntryStatus::Added,
+                    node: MerkleTreeNode::default_dir_from_path(dir),
+                };
+                // Keyed by the platform's path string, as the directory walk's other writers key it.
+                batch.put(
+                    dir.to_string_lossy().as_bytes(),
+                    &serialize_staged_node(&dir_entry)?,
+                );
             }
-        }
-        db.write(batch)?;
-        Ok(())
+            Ok::<_, OxenError>(())
+        })?;
+
+        Ok(staged_file_node)
     }
 
     /// Write a directory node to the staged db
@@ -553,10 +589,11 @@ impl StagedDBManager {
         seen_dirs: &Arc<Mutex<HashSet<PathBuf>>>,
     ) -> Result<(), OxenError> {
         let directory_path = directory_path.as_ref();
-        let directory_path_str = directory_path.to_str().unwrap();
-        let mut seen_dirs = seen_dirs.lock();
-        if !seen_dirs.insert(directory_path.to_path_buf()) {
-            return Ok(());
+        {
+            let mut seen_dirs = seen_dirs.lock();
+            if !seen_dirs.insert(directory_path.to_path_buf()) {
+                return Ok(());
+            }
         }
 
         let dir_entry = StagedMerkleTreeNode {
@@ -564,14 +601,11 @@ impl StagedDBManager {
             node: MerkleTreeNode::default_dir_from_path(directory_path),
         };
 
-        let mut buf = Vec::new();
-        dir_entry
-            .serialize(&mut Serializer::new(&mut buf))
-            .map_err(|e| {
-                OxenError::basic_str(format!("Failed to serialize directory entry: {e}"))
-            })?;
-        let db_w = self.staged_db.write();
-        db_w.put(directory_path_str, &buf)?;
+        // Keyed by the platform's path string, as the directory walk's other writers key it.
+        self.staged_db.put(
+            directory_path.to_string_lossy().as_bytes(),
+            &serialize_staged_node(&dir_entry)?,
+        )?;
 
         Ok(())
     }
@@ -591,19 +625,7 @@ impl StagedDBManager {
 
     /// True if the paths exists in the staged db. False means it does not exist.
     pub fn exists(&self, path: impl AsRef<Path>) -> Result<bool, OxenError> {
-        let key = normalize_key(&path);
-        Ok({
-            let db_r = self.staged_db.read();
-            // key_may_exist is a bloom filter that doesn't hit I/O
-            // if it says it doesn't exist, it 100% does not exist
-            if !db_r.key_may_exist(key.as_bytes()) {
-                false
-            } else {
-                // otherwise, we have to confirm with actual read
-                // we use get_pinned to avoid copying data -- we only want to know if it exists
-                db_r.get_pinned(key.as_bytes())?.is_some()
-            }
-        })
+        Ok(self.staged_db.contains(normalize_key(&path).as_bytes())?)
     }
 
     /// Read a file node from the staged db
@@ -611,7 +633,7 @@ impl StagedDBManager {
         &self,
         path: impl AsRef<Path>,
     ) -> Result<Option<StagedMerkleTreeNode>, OxenError> {
-        read_from_db(&self.staged_db.read(), path.as_ref())
+        read_from_db(self.staged_db.as_ref(), path.as_ref())
     }
 
     /// Every staged entry at or below `path`, with its path.
@@ -620,7 +642,7 @@ impl StagedDBManager {
         &self,
         path: &Path,
     ) -> Result<Vec<(PathBuf, StagedMerkleTreeNode)>, OxenError> {
-        staged_entries_under(path, &self.staged_db.read())
+        staged_entries_under(path, self.staged_db.as_ref())
     }
 
     /// The entry staged at `path`, wherever the writer keyed it (see `get_staged_value`), where
@@ -629,8 +651,7 @@ impl StagedDBManager {
         &self,
         path: &Path,
     ) -> Result<Option<StagedMerkleTreeNode>, OxenError> {
-        let db = self.staged_db.read();
-        let Some(value) = get_staged_value(&db, path)? else {
+        let Some(value) = get_staged_value(self.staged_db.as_ref(), path)? else {
             return Ok(None);
         };
         decode_staged_node(&path.to_string_lossy(), &value).map(Some)
@@ -667,59 +688,47 @@ impl StagedDBManager {
         read_progress: &ProgressBar,
         mut on_read: impl FnMut(&str, &[u8]),
     ) -> Result<(HashMap<PathBuf, Vec<StagedMerkleTreeNode>>, usize), OxenError> {
-        let db = self.staged_db.read();
         let start_path = util::fs::path_relative_to_dir(start_path, &self.repository.path)?;
         let mut total_entries = 0;
-        let iter = db.iterator(IteratorMode::Start);
         let mut dir_entries: HashMap<PathBuf, Vec<StagedMerkleTreeNode>> = HashMap::new();
-        for item in iter {
-            match item {
-                // key = file path, value = EntryMetaData
-                Ok((key, value)) => {
-                    // log::debug!("Key is {key:?}, value is {value:?}");
-                    let key =
-                        str::from_utf8(&key).map_err(|e| OxenError::basic_str(e.to_string()))?;
-                    let path = Path::new(key);
-                    if !path.starts_with(&start_path) {
-                        continue;
-                    }
-                    on_read(key, &value);
-
-                    // Older versions may have a corrupted StagedMerkleTreeNode that was staged
-                    // Ignore these when reading the staged db
-                    let entry: Result<StagedMerkleTreeNode, rmp_serde::decode::Error> =
-                        rmp_serde::from_slice(&value);
-                    let Ok(entry) = entry else {
-                        log::error!("read_staged_entries error decoding {key} path: {path:?}");
-                        continue;
-                    };
-                    log::debug!("read_staged_entries key {key} entry: {entry} path: {path:?}");
-
-                    if let EMerkleTreeNode::Directory(_) = &entry.node.node {
-                        // add the dir as a key in dir_entries
-                        log::debug!("read_staged_entries adding dir {path:?}");
-                        dir_entries.entry(path.to_path_buf()).or_default();
-                    }
-
-                    // add the file or dir as an entry under its parent dir
-                    if let Some(parent) = path.parent() {
-                        log::debug!(
-                            "read_staged_entries adding file {path:?} to parent {parent:?}"
-                        );
-                        dir_entries
-                            .entry(parent.to_path_buf())
-                            .or_default()
-                            .push(entry);
-                    }
-
-                    total_entries += 1;
-                    read_progress.set_message(format!("Found {total_entries} entries"));
-                }
-                Err(err) => {
-                    log::error!("Could not get staged entry: {err}");
-                }
+        // key = file path, value = EntryMetaData
+        self.staged_db.scan(&mut |key, value| {
+            let key = str::from_utf8(key).map_err(|err| KvError::Read(Box::new(err)))?;
+            let path = Path::new(key);
+            if !path.starts_with(&start_path) {
+                return Ok(ControlFlow::Continue(()));
             }
-        }
+            on_read(key, value);
+
+            // Older versions may have a corrupted StagedMerkleTreeNode that was staged
+            // Ignore these when reading the staged db
+            let entry: Result<StagedMerkleTreeNode, rmp_serde::decode::Error> =
+                rmp_serde::from_slice(value);
+            let Ok(entry) = entry else {
+                log::error!("read_staged_entries error decoding {key} path: {path:?}");
+                return Ok(ControlFlow::Continue(()));
+            };
+            log::debug!("read_staged_entries key {key} entry: {entry} path: {path:?}");
+
+            if let EMerkleTreeNode::Directory(_) = &entry.node.node {
+                // add the dir as a key in dir_entries
+                log::debug!("read_staged_entries adding dir {path:?}");
+                dir_entries.entry(path.to_path_buf()).or_default();
+            }
+
+            // add the file or dir as an entry under its parent dir
+            if let Some(parent) = path.parent() {
+                log::debug!("read_staged_entries adding file {path:?} to parent {parent:?}");
+                dir_entries
+                    .entry(parent.to_path_buf())
+                    .or_default()
+                    .push(entry);
+            }
+
+            total_entries += 1;
+            read_progress.set_message(format!("Found {total_entries} entries"));
+            Ok(ControlFlow::Continue(()))
+        })?;
 
         log::debug!(
             "read_staged_entries dir_entries.len(): {:?}",
@@ -738,90 +747,73 @@ impl StagedDBManager {
     }
 
     /// Remove staged entries and parent dir from staged db
-    /// Duplicate of rm::remove_staged_recursively, for workspaces use only
     pub fn remove_staged_recursively(
         &self,
         repo: &LocalRepository,
         paths: &HashSet<PathBuf>,
     ) -> Result<(), OxenError> {
-        let db_w = self.staged_db.write();
-        let iter = db_w.iterator(IteratorMode::Start);
-        // Iterate over staged_db and check if the path starts with the given path
-        for item in iter {
-            match item {
-                Ok((key, _)) => match str::from_utf8(&key) {
-                    Ok(key) => {
-                        log::debug!("considering key: {key:?}");
-                        for path in paths {
-                            let path = util::fs::path_relative_to_dir(path, &repo.path)?;
-                            let db_path = PathBuf::from(key);
-                            log::debug!("considering rm db_path: {db_path:?} for path: {path:?}");
-                            if db_path.starts_with(&path) && path != Path::new("") {
-                                let mut parent = db_path.parent().unwrap_or(Path::new(""));
-                                self.delete_entry_with_lock(&db_path, Some(&db_w))?;
-                                while parent != Path::new("") {
-                                    log::debug!("maybe cleaning up empty dir: {parent:?}");
-                                    self.cleanup_empty_dirs_with_lock(parent, &db_w)?;
-                                    parent = parent.parent().unwrap_or(Path::new(""));
-                                    if parent == Path::new("") {
-                                        self.cleanup_empty_dirs_with_lock(parent, &db_w)?;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        return Err(OxenError::basic_str(format!(
-                            "Could not read utf8 val: {e}"
-                        )));
-                    }
-                },
-                _ => {
-                    return Err(OxenError::basic_str(
-                        "Could not read iterate over db values",
-                    ));
-                }
-            }
-        }
-        Ok(())
+        remove_staged_recursively(self.staged_db.as_ref(), repo, paths)
     }
+}
 
-    /// Removes an empty directory from the staged db
-    fn cleanup_empty_dirs_with_lock(
-        &self,
-        path: &Path,
-        db_w: &parking_lot::RwLockWriteGuard<DB>,
-    ) -> Result<(), OxenError> {
-        let iter = db_w.iterator(IteratorMode::Start);
-        let mut total = 0;
-        for item in iter {
-            match item {
-                Ok((key, _)) => match str::from_utf8(&key) {
-                    Ok(key) => {
-                        log::debug!("considering key: {key:?}");
-                        let db_path = PathBuf::from(key);
-                        if db_path.starts_with(path) && path != db_path {
-                            total += 1;
+/// Unstages every entry at or below each of `paths`, which are relative to the repository, and
+/// then each ancestor directory the removals leave with nothing staged under it. A concurrent
+/// reader sees all of the changes or none.
+pub(crate) fn remove_staged_recursively(
+    store: &dyn KvEngine,
+    repo: &LocalRepository,
+    paths: &HashSet<PathBuf>,
+) -> Result<(), OxenError> {
+    store.with_txn(|txn| {
+        let mut staged: Vec<PathBuf> = Vec::new();
+        txn.scan(&mut |key, _| {
+            let key = str::from_utf8(key).map_err(|err| KvError::Read(Box::new(err)))?;
+            log::debug!("considering key: {key:?}");
+            staged.push(PathBuf::from(key));
+            Ok(ControlFlow::Continue(()))
+        })?;
+
+        // Check whether each staged path falls under one being removed, deleting it and then any
+        // ancestor the deletion left empty. The scan above borrows the transaction, so the
+        // deletions follow it.
+        for db_path in staged {
+            for path in paths {
+                let path = util::fs::path_relative_to_dir(path, &repo.path)?;
+                log::debug!("considering rm db_path: {db_path:?} for path: {path:?}");
+                if db_path.starts_with(&path) && path != Path::new("") {
+                    let mut parent = db_path.parent().unwrap_or(Path::new(""));
+                    txn.delete(normalize_key(&db_path).as_bytes())?;
+                    while parent != Path::new("") {
+                        log::debug!("maybe cleaning up empty dir: {parent:?}");
+                        cleanup_empty_dir(txn, parent)?;
+                        parent = parent.parent().unwrap_or(Path::new(""));
+                        if parent == Path::new("") {
+                            cleanup_empty_dir(txn, parent)?;
                         }
                     }
-                    Err(e) => {
-                        return Err(OxenError::basic_str(format!(
-                            "Could not read utf8 val: {e}"
-                        )));
-                    }
-                },
-                _ => {
-                    return Err(OxenError::basic_str(
-                        "Could not read iterate over db values",
-                    ));
                 }
             }
         }
-        log::debug!("total sub paths for dir {path:?}: {total}");
-        if total == 0 {
-            log::debug!("removing empty dir: {path:?}");
-            db_w.delete(normalize_key(path).as_bytes())?;
+        Ok::<_, OxenError>(())
+    })
+}
+
+/// Removes `path`'s staged entry when nothing is staged under it.
+fn cleanup_empty_dir(txn: &mut dyn KvTxn, path: &Path) -> Result<(), OxenError> {
+    let mut total = 0;
+    txn.scan(&mut |key, _| {
+        let key = str::from_utf8(key).map_err(|err| KvError::Read(Box::new(err)))?;
+        log::debug!("considering key: {key:?}");
+        let db_path = Path::new(key);
+        if db_path.starts_with(path) && path != db_path {
+            total += 1;
         }
-        Ok(())
+        Ok(ControlFlow::Continue(()))
+    })?;
+    log::debug!("total sub paths for dir {path:?}: {total}");
+    if total == 0 {
+        log::debug!("removing empty dir: {path:?}");
+        txn.delete(normalize_key(path).as_bytes())?;
     }
+    Ok(())
 }

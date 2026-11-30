@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::constants::{OXEN_HIDDEN_DIR, stream_segment_size};
+use crate::constants::stream_segment_size;
 use crate::core::refs::with_ref_manager;
 use crate::core::v_latest::commits;
 use crate::error::OxenError;
@@ -228,7 +228,6 @@ async fn sync_from_head(
     base: Option<&Commit>,
     pull_progress: &Arc<PullProgress>,
 ) -> Result<(), OxenError> {
-    let repo_hidden_dir = util::fs::oxen_hidden_dir(&repo.path);
     log::debug!("sync_from_head branch: {branch}");
 
     if let Some(base) = base {
@@ -245,11 +244,11 @@ async fn sync_from_head(
             fetch_opts,
         )
         .await?;
-        api::client::commits::download_base_head_dir_hashes(
+        api::client::commits::download_dir_hashes(
+            repo,
             remote_repo,
             &base.id,
-            &branch.commit_id,
-            &repo_hidden_dir,
+            Some(&branch.commit_id),
         )
         .await?;
     } else {
@@ -276,18 +275,10 @@ async fn sync_tree_from_commit(
     fetch_opts: &FetchOpts,
     pull_progress: &Arc<PullProgress>,
 ) -> Result<(), OxenError> {
-    let repo_hidden_dir = util::fs::oxen_hidden_dir(&repo.path);
-
     pull_progress.set_message(format!("Downloading commits from {}", commit_id.as_ref()));
     api::client::tree::download_trees_from(repo, remote_repo, &commit_id.as_ref(), fetch_opts)
         .await?;
-    api::client::commits::download_dir_hashes_from_commit(
-        remote_repo,
-        commit_id.as_ref(),
-        &repo_hidden_dir,
-    )
-    .await?;
-    Ok(())
+    api::client::commits::download_dir_hashes(repo, remote_repo, commit_id.as_ref(), None).await
 }
 
 fn collect_missing_entries(
@@ -442,17 +433,10 @@ pub async fn fetch_tree_and_hashes_for_commit_id(
     remote_repo: &RemoteRepository,
     commit_id: &str,
 ) -> Result<(), OxenError> {
-    let repo_hidden_dir = repo.path.join(OXEN_HIDDEN_DIR);
-    api::client::commits::download_dir_hashes_db_to_path(remote_repo, commit_id, &repo_hidden_dir)
-        .await?;
-
     let hash = commit_id.parse()?;
     api::client::tree::download_tree_from(repo, remote_repo, &hash).await?;
 
-    api::client::commits::download_dir_hashes_from_commit(remote_repo, commit_id, &repo_hidden_dir)
-        .await?;
-
-    Ok(())
+    api::client::commits::download_dir_hashes(repo, remote_repo, commit_id, None).await
 }
 
 #[tracing::instrument(
@@ -468,13 +452,6 @@ pub async fn fetch_full_tree_and_hashes(
     // Download the latest merkle tree
     // Must do this before downloading the commit node
     // because the commit node references the merkle tree
-    let repo_hidden_dir = repo.path.join(OXEN_HIDDEN_DIR);
-    api::client::commits::download_dir_hashes_db_to_path(
-        remote_repo,
-        &remote_branch.commit_id,
-        &repo_hidden_dir,
-    )
-    .await?;
 
     pull_progress.set_message(format!(
         "Downloading all commits from {}",
@@ -495,28 +472,30 @@ pub async fn fetch_full_tree_and_hashes(
             let base_commit_id = head_commit.id;
             let head_commit_id = &remote_branch.commit_id;
 
-            api::client::commits::download_base_head_dir_hashes(
+            api::client::commits::download_dir_hashes(
+                repo,
                 remote_repo,
                 &base_commit_id,
-                head_commit_id,
-                &repo_hidden_dir,
+                Some(head_commit_id),
             )
             .await?;
         } else {
             // Download the dir hashes from the remote branch commit
-            api::client::commits::download_dir_hashes_from_commit(
+            api::client::commits::download_dir_hashes(
+                repo,
                 remote_repo,
                 &remote_branch.commit_id,
-                &repo_hidden_dir,
+                None,
             )
             .await?;
         }
     } else {
         // Download the dir hashes from the remote branch commit
-        api::client::commits::download_dir_hashes_from_commit(
+        api::client::commits::download_dir_hashes(
+            repo,
             remote_repo,
             &remote_branch.commit_id,
-            &repo_hidden_dir,
+            None,
         )
         .await?;
     };

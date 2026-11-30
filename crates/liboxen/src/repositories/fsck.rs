@@ -18,16 +18,11 @@
 //!    for removed nested directories), those endpoints return "Resource not found" for
 //!    directories that are still present in the tree. See [`rebuild_dir_hash_db`].
 
-use rocksdb::DB;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use crate::core::db;
-use crate::core::db::dir_hashes::dir_hashes_db::{
-    dir_hash_db_path_from_commit_id, with_exclusive_access,
-};
-use crate::core::db::key_val::str_val_db;
+use crate::core::db::dir_hashes::dir_hashes_store::DirHashes;
 use crate::core::db::merkle_node::merkle_node_db::{
     MerkleNodeDB, is_pre_v025_payload, suppress_retired_format_logging,
 };
@@ -35,7 +30,6 @@ use crate::error::OxenError;
 use crate::model::merkle_tree::node::{EMerkleTreeNode, MerkleTreeNode, MerkleTreeNodeType};
 use crate::model::{Commit, LocalRepository, MerkleHash};
 use crate::repositories;
-use crate::util;
 
 /// What a [`scan_node_format`] pass found in one repository.
 #[derive(Debug, Default, Clone, Serialize)]
@@ -118,18 +112,14 @@ pub struct RebuildDirHashesStats {
     pub dirs_written: usize,
 }
 
-/// Rebuild a commit's `dir_hash_db` from its merkle tree.
+/// Rebuild a commit's dir hashes from its merkle tree.
 ///
-/// Walks every `Directory` node reachable from the commit's root and writes `(repo-relative
-/// path, dir hash)` into a fresh RocksDB, replacing any existing `dir_hash_db` for the commit.
-/// The root directory is keyed with an empty path, matching the convention used by the commit
-/// writer.
+/// Walks every `Directory` node reachable from the commit's root and stores `(repo-relative
+/// path, dir hash)` for each, replacing whatever the commit had. The root directory is keyed
+/// with an empty path, matching the convention the commit writer uses.
 ///
-/// Strategy: build the new database in a sibling temp directory, then hand off to
-/// [`with_exclusive_access`] for the swap. That helper takes the per-repo write barrier —
-/// waiting for in-flight readers to drop their `Arc<DB>`, which is what actually closes the
-/// RocksDB and releases the OS file handles Windows needs before rename — runs our rename
-/// dance, and releases the barrier.
+/// The replacement is one transaction, so a reader either sees the commit's previous dir hashes
+/// or the rebuilt set, and a failure part way through leaves the previous set in place.
 pub fn rebuild_dir_hash_db(
     repo: &LocalRepository,
     commit: &Commit,
@@ -145,64 +135,21 @@ pub fn rebuild_dir_hash_db(
 
     let pairs = collect_dir_hashes(&root);
 
-    let db_path = dir_hash_db_path_from_commit_id(repo, &commit.id);
-    // Suffix by commit id: each commit has its own temp paths. Concurrent rebuilds of the
-    // same commit will fail at RocksDB open (LOCK contention on the shared temp path); that's
-    // acceptable — this is a rare admin operation. A *previous* rebuild of this same commit
-    // may have crashed partway through and left one of these paths behind, so clean up any
-    // leftovers before we start; otherwise the RocksDB open below would reuse stale data,
-    // or the later rename would step on a non-empty target.
-    let new_path = db_path.with_file_name(format!("dir_hashes.new.{}", commit.id));
-    let old_path = db_path.with_file_name(format!("dir_hashes.old.{}", commit.id));
-    for path in [&new_path, &old_path] {
-        if path.exists() {
-            util::fs::remove_dir_all(path)?;
+    // A non-UTF-8 path has no key to store it under, and skipping it here keeps it out of both
+    // the store and the count.
+    let mut dir_hashes = HashMap::with_capacity(pairs.len());
+    for (path, hash) in pairs {
+        if path.to_str().is_none() {
+            log::error!("Skipping non-UTF-8 path during rebuild: {path:?}");
+            continue;
         }
+        dir_hashes.insert(path, hash);
     }
-
-    // 1. Write every (path, hash) into a fresh db at the temp location. Done outside the
-    //    exclusive-access block so we don't hold the slot lock while doing RocksDB writes.
-    let mut successful_writes: usize = 0;
-    {
-        let opts = db::key_val::opts::default();
-        let new_db: DB = DB::open(&opts, dunce::simplified(&new_path))?;
-        for (path, hash) in &pairs {
-            let Some(path_str) = path.to_str() else {
-                log::error!("Skipping non-UTF-8 path during rebuild: {path:?}");
-                continue;
-            };
-            str_val_db::put(&new_db, path_str, &hash.to_string())?;
-            successful_writes += 1;
-        }
-        // Drop the handle before renaming so RocksDB releases file locks.
-    }
-
-    // 2. Swap under the per-repo write barrier. In-flight readers finish and drop their
-    //    `Arc<DB>` before we enter the closure, so the RocksDB handle is already closed and
-    //    Windows will permit the renames; the next reader after the closure exits reopens.
-    let swap_db_path = db_path.clone();
-    with_exclusive_access(repo, move || {
-        let had_existing = swap_db_path.exists();
-        if had_existing {
-            util::fs::rename(&swap_db_path, &old_path)?;
-        }
-        util::fs::rename(&new_path, &swap_db_path)?;
-
-        if had_existing
-            && old_path.exists()
-            && let Err(err) = util::fs::remove_dir_all(&old_path)
-        {
-            log::warn!(
-                "rebuild_dir_hash_db: could not remove previous dir_hashes at \
-                 {old_path:?}: {err}"
-            );
-        }
-        Ok(())
-    })?;
+    DirHashes::open(repo, &commit.id).replace_all(&dir_hashes)?;
 
     Ok(RebuildDirHashesStats {
         commit_id: commit.id.clone(),
-        dirs_written: successful_writes,
+        dirs_written: dir_hashes.len(),
     })
 }
 
@@ -230,6 +177,7 @@ fn collect_dir_hashes(root: &MerkleTreeNode) -> Vec<(PathBuf, MerkleHash)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util;
 
     use std::path::PathBuf;
 
@@ -237,7 +185,6 @@ mod tests {
     use crate::repositories;
     use crate::storage::version_store::VersionLocation;
     use crate::test;
-    use crate::util;
 
     #[tokio::test]
     async fn test_fsck_dry_run_detects_corrupted_version() -> Result<(), OxenError> {
@@ -363,10 +310,12 @@ mod tests {
             // RocksDB on the same path — behavior that isn't reliably reflected in subsequent
             // reads on Windows, even after evicting the cached handle.
             let db_path =
-                crate::core::db::dir_hashes::dir_hashes_db::dir_hash_db_path_from_commit_id(
+                crate::core::db::dir_hashes::dir_hashes_store::dir_hash_db_path_from_commit_id(
                     &repo, &commit.id,
                 );
-            crate::core::db::dir_hashes::dir_hashes_db::remove_from_cache_with_children(&db_path)?;
+            crate::core::db::dir_hashes::dir_hashes_store::remove_from_cache_with_children(
+                &db_path,
+            );
             util::fs::remove_dir_all(&db_path)?;
 
             // With the db gone, path-based lookup now errors.

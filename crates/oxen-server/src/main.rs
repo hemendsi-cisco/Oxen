@@ -1,7 +1,11 @@
 use dotenvy::dotenv;
 use dotenvy::from_filename;
 use liboxen::api::requests::{RenameRepoRequest, RepoNew, TransferNamespaceRequest};
-use liboxen::constants::OXEN_VERSION;
+use liboxen::constants::{DIR_HASHES_REQUEST_LIMIT, OXEN_VERSION};
+use liboxen::core::db::backend_help;
+use liboxen::core::db::backend_migration;
+use liboxen::core::db::kv::KvBackend;
+use liboxen::core::db::merkle_node::MerkleNodeBackend;
 use liboxen::error::OxenError;
 use liboxen::model::User;
 use liboxen::model::metadata::metadata_image::ImgResize;
@@ -173,6 +177,8 @@ const START_SERVER_USAGE: &str = "Usage: `oxen-server start -i 0.0.0.0 -p 3000`"
         crate::controllers::commits::show,
         crate::controllers::commits::parents,
         crate::controllers::commits::download_dir_hashes_db,
+        crate::controllers::commits::download_dir_hashes,
+        crate::controllers::commits::upload_dir_hashes,
         crate::controllers::commits::download_commit_entries_db,
         crate::controllers::commits::create,
         crate::controllers::commits::upload_chunk,
@@ -345,7 +351,8 @@ enum ServerCommand {
         #[arg(
             long = "config",
             help = "Path to a TOML config file controlling server-wide settings \
-                    (currently: storage policy). When omitted, built-in defaults apply."
+                    (storage policy, and the storage engines new repositories and the name \
+                    table are created on). When omitted, built-in defaults apply."
         )]
         config: Option<PathBuf>,
 
@@ -363,12 +370,75 @@ enum ServerCommand {
     /// Record the name every repository holds in the server's name table. Run with the server
     /// stopped
     #[command(name = "seed-name-table")]
-    SeedNameTable,
+    SeedNameTable {
+        #[arg(long = "config", value_name = "PATH", help = NAME_TABLE_CONFIG_HELP)]
+        config: Option<PathBuf>,
+
+        #[arg(
+            long = backend_help::NAME_TABLE_ARG,
+            value_name = backend_help::ENGINE_VALUE_NAME,
+            help = name_table_engine_help(),
+        )]
+        name_table: Option<KvBackend>,
+    },
 
     /// Move every repository still at `{namespace}/{name}` to the directory its UUID places it in,
     /// reporting each one left where it is. Run with the server stopped
     #[command(name = "place-repositories-by-uuid")]
-    PlaceRepositoriesByUuid,
+    PlaceRepositoriesByUuid {
+        #[arg(long = "config", value_name = "PATH", help = NAME_TABLE_CONFIG_HELP)]
+        config: Option<PathBuf>,
+
+        #[arg(
+            long = backend_help::NAME_TABLE_ARG,
+            value_name = backend_help::ENGINE_VALUE_NAME,
+            help = name_table_engine_help(),
+        )]
+        name_table: Option<KvBackend>,
+    },
+
+    /// Convert the stores of every repository, and the server's name table, onto other storage
+    /// engines. Run with the server stopped
+    #[command(name = "migrate-backend")]
+    MigrateBackend {
+        #[arg(
+            long = "config",
+            value_name = "PATH",
+            help = "Path to the server's TOML config file, naming the engines to convert onto. \
+                    A store its [metadata] section does not name is left where it is, and the \
+                    arguments below override it."
+        )]
+        config: Option<PathBuf>,
+
+        #[arg(
+            long = backend_help::KEY_VALUE_ARG,
+            value_name = backend_help::ENGINE_VALUE_NAME,
+            help = convert_help(backend_help::KEY_VALUE),
+        )]
+        key_value: Option<KvBackend>,
+
+        #[arg(
+            long = backend_help::MERKLE_NODE_ARG,
+            value_name = backend_help::ENGINE_VALUE_NAME,
+            help = convert_help(backend_help::MERKLE_NODE),
+        )]
+        merkle_node: Option<MerkleNodeBackend>,
+
+        #[arg(
+            long = backend_help::NAME_TABLE_ARG,
+            value_name = backend_help::ENGINE_VALUE_NAME,
+            help = convert_help(backend_help::NAME_TABLE),
+        )]
+        name_table: Option<KvBackend>,
+
+        #[arg(
+            long = "namespace",
+            value_name = "NAME",
+            help = "Limit the conversion to one namespace's repositories, leaving out the name \
+                    table and repositories placed by UUID"
+        )]
+        namespace: Option<String>,
+    },
 
     /// Report which repositories hold Merkle nodes predating the v0.25.0 on-disk format
     #[command(name = "scan-node-format")]
@@ -487,6 +557,42 @@ enum ServerError {
 }
 
 /// Load the server's TOML config file. Missing path → built-in defaults.
+const NAME_TABLE_CONFIG_HELP: &str = "Path to the server's TOML config file, read for the engine to create the name table on if \
+     it does not exist yet. Overridden by --name-table-backend.";
+
+/// `store`'s help for a command that converts the store already on disk.
+fn convert_help(store: &str) -> String {
+    format!("{store} {}", backend_help::ON_CONVERSION)
+}
+
+/// The name table's help for a command that may create the table but never converts one.
+fn name_table_engine_help() -> String {
+    format!(
+        "{} {} Takes precedence over --config.",
+        backend_help::NAME_TABLE,
+        backend_help::IF_TABLE_ABSENT
+    )
+}
+
+/// Opens the name table before a command that is run with the server stopped reads or writes it,
+/// on the engine `name_table` names, else the one `config` does, else the built-in default.
+///
+/// Without this the first read creates a missing table on the built-in default whatever the
+/// server is configured for, and the engine on disk wins from then on, so the server would go on
+/// serving a table its configuration never asked for. Returns the open table, which the caller
+/// holds until it is done.
+fn settle_name_table_engine(
+    sync_dir: &Path,
+    config: Option<&Path>,
+    name_table: Option<KvBackend>,
+) -> Result<NameTable, ServerError> {
+    let backend = match name_table {
+        Some(backend) => backend,
+        None => load_server_config(config)?.metadata.name_table_backend(),
+    };
+    Ok(NameTable::open_or_create(sync_dir, backend)?)
+}
+
 fn load_server_config(path: Option<&Path>) -> Result<Config, ServerError> {
     let Some(path) = path else {
         return Ok(Config::default());
@@ -556,9 +662,28 @@ async fn server() -> Result<(), ServerError> {
             Ok(())
         }
 
-        ServerCommand::SeedNameTable => seed_name_table(&sync_dir),
+        ServerCommand::SeedNameTable { config, name_table } => {
+            seed_name_table(&sync_dir, config.as_deref(), name_table)
+        }
 
-        ServerCommand::PlaceRepositoriesByUuid => place_repositories_by_uuid(&sync_dir),
+        ServerCommand::PlaceRepositoriesByUuid { config, name_table } => {
+            place_repositories_by_uuid(&sync_dir, config.as_deref(), name_table)
+        }
+
+        ServerCommand::MigrateBackend {
+            config,
+            key_value,
+            merkle_node,
+            name_table,
+            namespace,
+        } => migrate_backend(
+            &sync_dir,
+            config.as_deref(),
+            key_value,
+            merkle_node,
+            name_table,
+            namespace.as_deref(),
+        ),
 
         ServerCommand::ScanNodeFormat { namespace, limit } => {
             scan_node_format(&sync_dir, namespace.as_deref(), limit)
@@ -584,7 +709,12 @@ fn refuse_a_namespace_called_repo(sync_dir: &Path) -> Result<(), ServerError> {
 
 /// Move every repository in the legacy layout under `sync_dir` to the directory its UUID places it
 /// in, reporting each one left where it is and why.
-fn place_repositories_by_uuid(sync_dir: &Path) -> Result<(), ServerError> {
+fn place_repositories_by_uuid(
+    sync_dir: &Path,
+    config: Option<&Path>,
+    name_table: Option<KvBackend>,
+) -> Result<(), ServerError> {
+    let _name_table = settle_name_table_engine(sync_dir, config, name_table)?;
     refuse_a_namespace_called_repo(sync_dir)?;
     let placed = placement::place_all_by_uuid(sync_dir)?;
     // KEEP as println! -- do not log!
@@ -602,7 +732,12 @@ fn place_repositories_by_uuid(sync_dir: &Path) -> Result<(), ServerError> {
 
 /// Record the name every repository under `sync_dir` holds in the server's name table, reporting
 /// what the table answers for once the walk is done.
-fn seed_name_table(sync_dir: &Path) -> Result<(), ServerError> {
+fn seed_name_table(
+    sync_dir: &Path,
+    config: Option<&Path>,
+    name_table: Option<KvBackend>,
+) -> Result<(), ServerError> {
+    let _name_table = settle_name_table_engine(sync_dir, config, name_table)?;
     let seeded = seed::run(sync_dir)?;
     // KEEP as println! -- do not log!
     println!(
@@ -613,6 +748,131 @@ fn seed_name_table(sync_dir: &Path) -> Result<(), ServerError> {
         seeded.unlistable,
         seeded.unclaimed,
         seeded.complete()
+    );
+    Ok(())
+}
+
+/// Convert every repository under `sync_dir`, and the server's name table, onto the engines
+/// named, leaving whatever is not named on the engine it is already on.
+///
+/// Each repository is converted on its own, and one that fails is reported and counted rather
+/// than ending the run, so a single damaged repository does not strand the rest half converted.
+/// Re-running picks up where an interrupted run left off.
+fn migrate_backend(
+    sync_dir: &Path,
+    config: Option<&Path>,
+    key_value: Option<KvBackend>,
+    merkle_node: Option<MerkleNodeBackend>,
+    name_table: Option<KvBackend>,
+    namespace: Option<&str>,
+) -> Result<(), ServerError> {
+    // Held for the whole run. A store converts by being rewritten and swapped into place, and a
+    // server holding the old one across that swap reads files that no longer back anything —
+    // which the engines do not all catch, since an LMDB store is reachable from several processes
+    // at once by design and converts out from under a running server without failing.
+    let _lock = sync_dir::server_lock::acquire_exclusive(sync_dir)?;
+
+    // A store the config says nothing about is left on the engine it is on, so pointing this at
+    // a config file converts onto what that file asks for and nothing else. An argument given
+    // outright wins, so one store can be sent somewhere other than the config names.
+    let configured = load_server_config(config)?.metadata.configured();
+    let key_value = key_value.or(configured.key_value);
+    let merkle_node = merkle_node.or(configured.merkle_node);
+    let name_table = name_table.or(configured.name_table);
+
+    if key_value.is_none() && merkle_node.is_none() && name_table.is_none() {
+        return Err(OxenError::internal_error(
+            "Name at least one of --key-value, --merkle-node, or --name-table to convert, or \
+             pass --config pointing at a config file whose [metadata] section names one",
+        )
+        .into());
+    }
+
+    let repo_dirs = match namespace {
+        // Fail loudly on a namespace that isn't there, rather than converting nothing and
+        // reporting a zero summary indistinguishable from a namespace already on the target.
+        Some(one) => {
+            let namespace_dir = sync_dir.join(one);
+            if !namespace_dir.is_dir() {
+                return Err(ServerError::NamespaceNotFound {
+                    namespace: one.to_string(),
+                    sync_dir: sync_dir.to_path_buf(),
+                });
+            }
+            vec![sync_dir::repo_dirs(&namespace_dir)]
+        }
+        None => sync_dir::namespace_dirs(sync_dir)?
+            .iter()
+            .map(|namespace_dir| sync_dir::repo_dirs(namespace_dir))
+            // Repositories placed by UUID sit in no namespace's directory, so only a run over the
+            // whole server reaches them.
+            .chain([sync_dir::placed_repo_dirs(sync_dir)])
+            .collect(),
+    };
+
+    let (mut converted, mut unchanged, mut failed, mut unlistable) =
+        (0usize, 0usize, 0usize, 0usize);
+    let mut stores = 0usize;
+    for repo_dir in repo_dirs {
+        // A directory that cannot be listed hides an unknown number of repositories, so skipping
+        // it quietly would understate every total below with nothing to say so.
+        let repo_dir = match repo_dir {
+            Ok(repo_dirs) => repo_dirs,
+            Err(err) => {
+                unlistable += 1;
+                // KEEP as println! -- do not log!
+                println!("cannot list: {err}");
+                continue;
+            }
+        };
+
+        for repo_dir in repo_dir {
+            let label = repo_dir
+                .strip_prefix(sync_dir)
+                .unwrap_or(&repo_dir)
+                .display()
+                .to_string();
+            match backend_migration::migrate_repo(&repo_dir, key_value, merkle_node) {
+                Ok(stats) if stats.is_empty() => unchanged += 1,
+                Ok(stats) => {
+                    converted += 1;
+                    stores += stats.stores_converted;
+                    // KEEP as println! -- do not log!
+                    println!(
+                        "{label}\tconverted stores={} entries={}",
+                        stats.stores_converted, stats.entries_copied
+                    );
+                }
+                Err(err) => {
+                    failed += 1;
+                    // KEEP as println! -- do not log!
+                    println!("{label}\tfailed: {err}");
+                }
+            }
+        }
+    }
+
+    // The name table belongs to the server rather than to a namespace, so a run limited to one
+    // namespace leaves it alone.
+    if let Some(name_table) = name_table.filter(|_| namespace.is_none()) {
+        let stats = backend_migration::migrate_name_table(sync_dir, name_table)?;
+        // KEEP as println! -- do not log!
+        println!(
+            "name table\t{} entries={}",
+            if stats.is_empty() {
+                "unchanged"
+            } else {
+                "converted"
+            },
+            stats.entries_copied
+        );
+    }
+
+    // KEEP as println! -- do not log!
+    println!(
+        "converted={converted} unchanged={unchanged} failed={failed} unlistable={unlistable} \
+         stores={stores} every_repository_converted={}",
+        failed == 0 && unlistable == 0
     );
     Ok(())
 }
@@ -853,6 +1113,24 @@ async fn start(
         Err(e) => log::error!("Failed to preload DuckDB extensions: {e}"),
     }
 
+    // Taken before anything opens a store, and held until the server stops, so a command that
+    // needs the sync dir to itself — converting a repository's stores between engines rewrites
+    // each one and swaps it into place — is refused while this server is serving it. Shared, so
+    // servers do not exclude each other: what a second one on a sync dir can do is for the
+    // engines to decide.
+    let _sync_dir_lock = sync_dir::server_lock::acquire_shared(sync_dir)
+        .map_err(|err| std::io::Error::other(err.to_string()))?;
+
+    // Settle the name table's engine before anything reads or writes it, so a server with no
+    // table yet creates one on the configured engine rather than on whichever engine the first
+    // caller happens to open. A table already on disk is opened on the engine that wrote it.
+    // Held until the server stops, so a request's repository lookup finds the table open.
+    let _name_table = NameTable::open_or_create(sync_dir, config.metadata.name_table_backend())
+        .inspect_err(
+            |err| tracing::error!(exception.message = %err, "Failed to open the name table"),
+        )
+        .ok();
+
     // A repository no create, delete, or transfer has passed through holds no entry, so walking
     // the configs is where the table's entry for it comes from. A table already covering every
     // repository is not walked again.
@@ -861,12 +1139,6 @@ async fn start(
         Ok(None) => {}
         Err(err) => tracing::error!(exception.message = %err, "Failed to seed the name table"),
     }
-    // Held until the server stops, so a request's repository lookup finds the table's env open.
-    let _name_table = NameTable::open(sync_dir)
-        .inspect_err(
-            |err| tracing::error!(exception.message = %err, "Failed to open the name table"),
-        )
-        .ok();
 
     let data = app_data::OxenAppData {
         path: PathBuf::from(sync_dir),
@@ -923,6 +1195,9 @@ async fn start(
                 SwaggerUi::new("/swagger-ui/{_:.*}")
                     .url("/api/_spec/oxen_server_openapi.json", ApiDoc::openapi()),
             )
+            // A dir-hashes push batches many commits into one request, which the 2 MB default
+            // would cap far below what a round trip can carry.
+            .app_data(web::JsonConfig::default().limit(DIR_HASHES_REQUEST_LIMIT))
             .service(web::scope("/api/repos").configure(routes::config))
             .default_service(web::route().to(controllers::not_found::index))
             .wrap(DefaultHeaders::new().add(("oxen-version", OXEN_VERSION)))
@@ -975,9 +1250,44 @@ async fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::metadata_policy::MetadataPolicy;
     use crate::config::storage_policy::StoragePolicy;
     use std::io::Write;
     use tempfile::NamedTempFile;
+
+    /// A command run with the server stopped creates a missing name table on the engine it was
+    /// pointed at, rather than on the built-in default, which the engine on disk would then
+    /// pin for good. `--name-table` wins over `--config`, and with neither the default stands.
+    #[test]
+    fn settle_name_table_engine_creates_on_the_configured_engine() {
+        use liboxen::repositories::name_table::name_table_backend;
+
+        let settled = |name_table, config: Option<&Path>| {
+            let sync_dir = tempfile::tempdir().expect("a temp sync dir");
+            let table = settle_name_table_engine(sync_dir.path(), config, name_table)
+                .expect("the table opens");
+            drop(table);
+            let on_disk = name_table_backend(sync_dir.path());
+            (sync_dir, on_disk)
+        };
+
+        let mut config_file = NamedTempFile::new().expect("a temp config");
+        writeln!(config_file, "[metadata]\nname_table_backend = \"redb\"")
+            .expect("the config writes");
+
+        assert_eq!(settled(Some(KvBackend::Redb), None).1, KvBackend::Redb);
+        assert_eq!(settled(None, Some(config_file.path())).1, KvBackend::Redb);
+        assert_eq!(
+            settled(Some(KvBackend::Lmdb), Some(config_file.path())).1,
+            KvBackend::Lmdb,
+            "--name-table takes precedence over --config"
+        );
+        assert_eq!(
+            settled(None, None).1,
+            MetadataPolicy::default().name_table_backend(),
+            "neither flag leaves the built-in default"
+        );
+    }
 
     #[test]
     fn load_server_config_returns_default_when_no_path() {

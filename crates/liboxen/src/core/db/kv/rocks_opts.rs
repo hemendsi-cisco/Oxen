@@ -33,16 +33,32 @@ pub fn default() -> Options {
     opts
 }
 
-/// Writes tables in [`TABLE_FORMAT_VERSION`] for databases opened with `opts`.
+/// Bits of bloom filter per key, RocksDB's own default, which costs about 1% false positives.
+/// A false positive only means the lookup reads the table it could have skipped, so raising this
+/// trades memory for fewer such reads and lowering it does the reverse.
+const BLOOM_FILTER_BITS_PER_KEY: f64 = 10.0;
+
+/// Writes tables in [`TABLE_FORMAT_VERSION`] for databases opened with `opts`, each carrying a
+/// bloom filter.
+///
+/// Oxen's key-value stores are read mostly by point lookup — a ref by name, a staged entry by
+/// path, a Merkle node by hash — and without a filter each of those reads every table whose key
+/// range covers the key, whether or not the key is in it. The filter is also what makes
+/// `key_may_exist` worth calling, since with no filter it can only answer from the memtable and
+/// the block cache.
 fn set_table_format(opts: &mut Options) {
     let mut table_opts = BlockBasedOptions::default();
     table_opts.set_format_version(TABLE_FORMAT_VERSION);
+    // Full filters, one per table, rather than the older per-block filters: a point lookup then
+    // consults one filter for the whole table instead of one per block it would otherwise read.
+    table_opts.set_bloom_filter(BLOOM_FILTER_BITS_PER_KEY, false);
     opts.set_block_based_table_factory(&table_opts);
 }
 
 #[cfg(test)]
 mod tests {
     use rocksdb::DB;
+    use rocksdb::statistics::Ticker;
 
     use super::*;
     use crate::error::OxenError;
@@ -56,7 +72,12 @@ mod tests {
         test::run_empty_dir_test(|dir| {
             let db_path = dir.join("db");
             {
-                let db: DB = DB::open(&default(), &db_path)?;
+                // Statistics are what make the filter's work observable below; they are not part
+                // of what a database opens with.
+                let mut opts = default();
+                opts.enable_statistics();
+
+                let db: DB = DB::open(&opts, &db_path)?;
                 for i in 0..1000 {
                     db.put(format!("key{i:05}"), format!("value{i}"))?;
                 }
@@ -79,6 +100,17 @@ mod tests {
                 }
 
                 db.flush()?;
+
+                // A table carries a bloom filter, so a lookup for a key it cannot hold is
+                // answered by the filter rather than by reading the table. The keys have to be
+                // out of the memtable and in a table first, which the flush above does.
+                for i in 0..1000 {
+                    assert_eq!(db.get(format!("absent{i:05}"))?, None);
+                }
+                assert!(
+                    opts.get_ticker_count(Ticker::BloomFilterUseful) > 0,
+                    "no lookup was answered by a filter, so the tables carry none"
+                );
             }
 
             let mut tables = 0;

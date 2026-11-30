@@ -17,13 +17,22 @@ crate-type = ["cdylib"] # PyO3 needs this crate to be a cdylib so it can link ag
 test = false
 
 [features]
-default = []
+default = ["liboxen/default"]
+
+# Pass liboxen's storage-engine features through, so a build can carry one engine.
+rocksdb = ["liboxen/rocksdb"]
+lmdb = ["liboxen/lmdb"]
+redb = ["liboxen/redb"]
+
+# Pass liboxen's tabular engine through, so a build without it refuses data-frame work rather
+# than carrying the engine.
+duckdb = ["liboxen/duckdb"]
 metrics = ["liboxen/metrics"]
 otel = ["liboxen/otel"]
 production = ["metrics", "otel", "default"]
 
 [dependencies]
-liboxen = { workspace = true }
+liboxen = { workspace = true, default-features = false }
 log = { workspace = true }
 pyo3 = { workspace = true }
 pyo3-async-runtimes = { workspace = true }

@@ -15,7 +15,14 @@ use crate::core::staged;
 use crate::core::v_latest::commits::remove_commit_count_db_from_cache_with_children;
 use crate::core::workspaces::workspace_name_index;
 use crate::error::OxenError;
+#[cfg(feature = "lmdb")]
 use crate::lmdb::env_registry::shared_env_is_live_under;
+
+/// With no LMDB layer compiled, no env can be live, so nothing is waited out.
+#[cfg(not(feature = "lmdb"))]
+fn shared_env_is_live_under(_dir: &std::path::Path) -> bool {
+    false
+}
 use crate::repositories::name_table::NameTable;
 use crate::sync_dir::{namespace_dirs, prepare_placed_repo_dir, repo_dirs};
 use crate::util;

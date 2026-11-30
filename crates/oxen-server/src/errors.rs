@@ -4,6 +4,7 @@ use actix_web::{HttpResponse, error};
 use derive_more::{Display, Error};
 use liboxen::constants;
 use liboxen::core::db::data_frames::DataFrameError;
+use liboxen::core::db::data_frames::engine::TabularError;
 use liboxen::core::db::merkle_node::merkle_node_db::MerkleDbError;
 use liboxen::error::{OxenError, PathBufError, StringError};
 use liboxen::model::{Branch, Workspace};
@@ -934,6 +935,55 @@ impl error::ResponseError for OxenHttpError {
                         });
                         HttpResponse::BadRequest().json(error_json)
                     }
+                    OxenError::DirHashTransferUnsupportedBackend { backend, .. } => {
+                        log::warn!(
+                            "Repository is on the {backend} key-value backend, which push and pull cannot carry dir hashes for"
+                        );
+                        let error_json = json!({
+                            "error": {
+                                "type": "dir_hash_transfer_unsupported_backend",
+                                "title": "Unsupported Repository Storage Backend",
+                                "detail": format!("Push and pull carry dir hashes as rocksdb files, so they cannot serve this repository, which is on the {backend} key-value backend."),
+                            },
+                            "status": STATUS_ERROR,
+                            "status_message": MSG_BAD_REQUEST,
+                        });
+                        HttpResponse::BadRequest().json(error_json)
+                    }
+                    OxenError::MerkleNodeBackendMismatch {
+                        configured, found, ..
+                    } => {
+                        log::warn!(
+                            "Repository records the {configured} merkle node backend but its nodes are on {found}"
+                        );
+                        let error_json = json!({
+                            "error": {
+                                "type": "merkle_node_backend_mismatch",
+                                "title": "Misconfigured Repository Storage Backend",
+                                "detail": format!("This repository records the {configured} merkle node backend, but its nodes were written by {found}. Correct `merkle_node_backend` in its config."),
+                            },
+                            "status": STATUS_ERROR,
+                            "status_message": MSG_BAD_REQUEST,
+                        });
+                        HttpResponse::BadRequest().json(error_json)
+                    }
+                    OxenError::KeyValueBackendMismatch {
+                        configured, found, ..
+                    } => {
+                        log::warn!(
+                            "Repository records the {configured} key-value backend but its stores are on {found}"
+                        );
+                        let error_json = json!({
+                            "error": {
+                                "type": "key_value_backend_mismatch",
+                                "title": "Misconfigured Repository Storage Backend",
+                                "detail": format!("This repository records the {configured} key-value backend, but its metadata stores were written by {found}. Correct `key_value_backend` in its config."),
+                            },
+                            "status": STATUS_ERROR,
+                            "status_message": MSG_BAD_REQUEST,
+                        });
+                        HttpResponse::BadRequest().json(error_json)
+                    }
                     // Distinct from UnsupportedRepoVersion above: that one trusts the repo's
                     // declared min_version, which can disagree with the bytes actually on disk.
                     // This arm is reached when a node itself turns out to predate the format.
@@ -967,12 +1017,12 @@ impl error::ResponseError for OxenHttpError {
                         });
                         HttpResponse::BadRequest().json(error_json)
                     }
-                    OxenError::DUCKDB(error) => handle_duckdb(error),
+                    OxenError::Tabular(error) => handle_tabular(error),
                     OxenError::PolarsError(polars_error) => {
                         handle_polars(polars_error, error.is_polars_io_error())
                     }
                     OxenError::DataFrameError(data_frame_error) => match data_frame_error {
-                        DataFrameError::DuckDb(error) => handle_duckdb(error),
+                        DataFrameError::Tabular(error) => handle_tabular(error),
                         DataFrameError::Polars(polars_error) => {
                             handle_polars(polars_error, error.is_polars_io_error())
                         }
@@ -1295,9 +1345,25 @@ impl error::ResponseError for OxenHttpError {
     }
 }
 
-/// Convert a [`duckdb::Error`] into a HTTP bad request error.
-fn handle_duckdb(error: &impl std::error::Error) -> HttpResponse {
-    log::warn!("DuckDB error: {error}");
+/// Convert a [`TabularError`] into an HTTP response: a 400 for a query the caller got wrong, and
+/// a 501 for a server built without a tabular engine, which no change to the request can satisfy.
+fn handle_tabular(error: &TabularError) -> HttpResponse {
+    if matches!(error, TabularError::NotCompiled) {
+        tracing::error!(
+            exception.message = ?error,
+            "A data frame request reached a server built without a tabular engine"
+        );
+        return HttpResponse::NotImplemented().json(json!({
+            "error": {
+                "type": "query_error",
+                "title": "This server cannot query data frames",
+                "detail": format!("{error}"),
+            },
+            "status": STATUS_ERROR,
+            "status_message": MSG_INTERNAL_SERVER_ERROR,
+        }));
+    }
+    log::warn!("Tabular engine error: {error}");
     let error_json = json!({
         "error": {
             "type": "query_error",

@@ -1,7 +1,12 @@
+use clap::{Arg, ArgMatches, Command, value_parser};
 use liboxen::api;
 use liboxen::command::migrate::ALL_MIGRATIONS;
 use liboxen::config::AuthConfig;
 use liboxen::constants;
+use liboxen::core::db::backend_help;
+use liboxen::core::db::kv::KvBackend;
+use liboxen::core::db::merkle_node::MerkleNodeBackend;
+use liboxen::core::db::{ConfiguredBackends, RepoBackends, backends_from_config_file};
 use liboxen::error::OxenError;
 use liboxen::model::LocalRepository;
 use liboxen::util;
@@ -139,12 +144,137 @@ fn path_relative_to_repo_from(
     util::fs::path_relative_to_dir(normalized, repo_path)
 }
 
+/// Adds the arguments choosing the engines a repository this command creates runs on.
+///
+/// Each store is named on its own. There is deliberately no argument setting every store at
+/// once, because the stores do not all accept the same engines: RocksDB holds key-value stores
+/// but not Merkle nodes, so such an argument would have to refuse some of its own values.
+pub fn with_backend_args(cmd: Command) -> Command {
+    cmd.arg(
+        Arg::new("config")
+            .long("config")
+            .value_name("PATH")
+            .help(
+                "Path to a TOML config file whose [metadata] section names the engines, the \
+                 same file and keys oxen-server reads. The arguments below override it, and a \
+                 store neither names keeps its default. Unrelated to --config-dir, which is \
+                 where oxen keeps your user and auth config.",
+            )
+            .action(clap::ArgAction::Set),
+    )
+    .arg(
+        Arg::new(backend_help::KEY_VALUE_ARG)
+            .long(backend_help::KEY_VALUE_ARG)
+            .value_name(backend_help::ENGINE_VALUE_NAME)
+            .value_parser(value_parser!(KvBackend))
+            .help(format!(
+                "{} {}",
+                backend_help::KEY_VALUE,
+                backend_help::AT_CREATION
+            ))
+            .action(clap::ArgAction::Set),
+    )
+    .arg(
+        Arg::new(backend_help::MERKLE_NODE_ARG)
+            .long(backend_help::MERKLE_NODE_ARG)
+            .value_name(backend_help::ENGINE_VALUE_NAME)
+            .value_parser(value_parser!(MerkleNodeBackend))
+            .help(format!(
+                "{} {}",
+                backend_help::MERKLE_NODE,
+                backend_help::AT_CREATION
+            ))
+            .action(clap::ArgAction::Set),
+    )
+}
+
+/// The engines a repository this command creates runs on, from the arguments
+/// [`with_backend_args`] adds: each one given, else what `--config` names, else the default.
+pub fn backends_from_args(args: &ArgMatches) -> Result<RepoBackends, OxenError> {
+    let configured = match args.get_one::<String>("config") {
+        Some(path) => backends_from_config_file(Path::new(path))?,
+        None => ConfiguredBackends::default(),
+    };
+    Ok(ConfiguredBackends {
+        key_value: args
+            .get_one::<KvBackend>(backend_help::KEY_VALUE_ARG)
+            .copied()
+            .or(configured.key_value),
+        merkle_node: args
+            .get_one::<MerkleNodeBackend>(backend_help::MERKLE_NODE_ARG)
+            .copied()
+            .or(configured.merkle_node),
+        // A client has no name table, so a server config's setting for it is ignored.
+        name_table: None,
+    }
+    .or_default())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{check_repo_migration_needed, path_relative_to_repo_from};
+
+    use super::{
+        backends_from_args, check_repo_migration_needed, path_relative_to_repo_from,
+        with_backend_args,
+    };
+    use clap::Command;
+    use liboxen::core::db::RepoBackends;
+    use liboxen::core::db::kv::KvBackend;
+    use liboxen::core::db::merkle_node::MerkleNodeBackend;
     use liboxen::error::OxenError;
     use liboxen::test;
+    use std::io::Write;
     use std::path::{Path, PathBuf};
+    use tempfile::NamedTempFile;
+
+    /// Each argument moves only its own store, `--config` supplies the stores no argument
+    /// names, and a store neither names keeps its default. A server config's name table key is
+    /// ignored, since a client has none.
+    #[test]
+    fn test_backend_args_choose_the_repositorys_engines() {
+        let parse = |argv: &[&str]| {
+            backends_from_args(
+                &with_backend_args(Command::new("test"))
+                    .try_get_matches_from(argv)
+                    .expect("the arguments parse"),
+            )
+        };
+
+        let defaults = RepoBackends::default();
+        assert_eq!(parse(&["test"]).expect("no arguments"), defaults);
+
+        let kv_only = parse(&["test", "--key-value-backend", "redb"]).expect("one store moves");
+        assert_eq!(kv_only.key_value, KvBackend::Redb);
+        assert_eq!(kv_only.merkle_node, defaults.merkle_node);
+
+        let mut config = NamedTempFile::new().expect("a temp config");
+        writeln!(
+            config,
+            "[storage]\nbackends = [\"local\"]\n\n[metadata]\nkey_value_backend = \"redb\"\n\
+             merkle_node_backend = \"redb\"\nname_table_backend = \"rocksdb\""
+        )
+        .expect("the config writes");
+        let path = config.path().to_str().expect("a utf-8 temp path");
+
+        assert_eq!(
+            parse(&["test", "--config", path]).expect("the config names both"),
+            RepoBackends {
+                key_value: KvBackend::Redb,
+                merkle_node: MerkleNodeBackend::Redb,
+            },
+            "an unrelated [storage] section and the server-only name table key are ignored"
+        );
+        assert_eq!(
+            parse(&["test", "--config", path, "--key-value-backend", "lmdb"])
+                .expect("the argument wins for its own store")
+                .key_value,
+            KvBackend::Lmdb
+        );
+        assert!(
+            parse(&["test", "--config", "/no/such/oxen-server.toml"]).is_err(),
+            "a config file that cannot be read is reported, not ignored"
+        );
+    }
 
     #[test]
     fn fresh_repo_is_not_blocked() -> Result<(), OxenError> {

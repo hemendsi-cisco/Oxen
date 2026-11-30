@@ -44,6 +44,11 @@ impl LmdbSlot {
             handles: OnceLock::new(),
         }
     }
+
+    /// Where this slot's env lives, whether or not it has been opened.
+    pub(crate) fn env_dir(&self) -> &Path {
+        &self.env_dir
+    }
 }
 
 impl fmt::Debug for LmdbSlot {

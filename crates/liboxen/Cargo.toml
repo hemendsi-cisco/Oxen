@@ -19,7 +19,7 @@ publish = true
 
 [package.metadata.docs.rs]
 default-target = "x86_64-unknown-linux-gnu"
-features = ["duckdb"] # this is without "duckdb/bundled"
+features = ["docs"] # every default except "duckdb/bundled"
 no-default-features = true
 
 [package.metadata.cargo-machete]
@@ -30,8 +30,28 @@ name = "liboxen"
 path = "src/lib.rs"
 
 [features]
-default = ["duckdb/bundled"]
-docs = ["duckdb"]
+default = ["duckdb/bundled", "rocksdb", "lmdb", "redb"]
+# Everything `default` carries except "duckdb/bundled", for docs.rs. The storage engines are in
+# it because a build with none of them is refused; see `core::db::kv`.
+docs = ["duckdb", "rocksdb", "lmdb", "redb"]
+
+# Each key-value storage engine is its own feature, so a build carries only the ones it runs on.
+# All three are on by default, so an ordinary build reads a repository on any of them. Dropping
+# one drops its dependency: `librocksdb-sys` dominates a clean build of the three, so a
+# redb-only build (`--no-default-features --features duckdb/bundled,redb`) is markedly faster to
+# compile. A build that meets a repository on an engine it lacks says so; see
+# `core::db::kv::backend`.
+rocksdb = ["dep:rocksdb"]
+lmdb = ["dep:heed", "dep:page_size"]
+redb = ["dep:redb"]
+# `duckdb` is the tabular engine, which indexes and queries data frames. It is an optional
+# dependency, so enabling it is what turns the engine on, and `duckdb/bundled` builds it from
+# vendored sources, which is how `default` carries it. That vendored C++ is about as expensive to
+# compile as `librocksdb-sys`, so a build that only versions files can drop it; every data-frame
+# operation then refuses with
+# "compiled without a tabular engine" rather than failing some other way. See
+# `core::db::data_frames::engine`.
+
 ffmpeg = ["dep:video-rs"]
 metrics = ["dep:metrics"]
 otel = [
@@ -78,7 +98,7 @@ futures = { workspace = true }
 futures-util = { workspace = true }
 glob = { workspace = true }
 glob-match = { workspace = true }
-heed = { workspace = true }
+heed = { workspace = true, optional = true }
 hex = { workspace = true }
 http = { workspace = true }
 humantime = { workspace = true }
@@ -101,8 +121,7 @@ opentelemetry = { workspace = true, optional = true }
 opentelemetry-appender-tracing = { workspace = true, optional = true }
 opentelemetry-otlp = { workspace = true, optional = true }
 opentelemetry_sdk = { workspace = true, optional = true }
-os_path = { workspace = true }
-page_size = { workspace = true }
+page_size = { workspace = true, optional = true }
 par-stream = { workspace = true }
 parking_lot = { workspace = true }
 pathdiff = { workspace = true }
@@ -111,10 +130,11 @@ polars-buffer = { workspace = true }
 qsv-sniffer = { workspace = true }
 rand = { workspace = true }
 rayon = { workspace = true }
+redb = { workspace = true, optional = true }
 regex = { workspace = true }
 reqwest = { workspace = true }
 rmp-serde = { workspace = true }
-rocksdb = { workspace = true }
+rocksdb = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_derive = { workspace = true }
 serde_json = { workspace = true }
@@ -155,7 +175,7 @@ rustix = { workspace = true }
 # LMDB's default System V semaphores on macOS are keyed by 16 bits of the lock file's inode, so two
 # envs can share a lock and one closing breaks the other's transactions with EINVAL (ENG-2066).
 [target.'cfg(target_os = "macos")'.dependencies]
-heed = { workspace = true, features = ["posix-sem"] }
+heed = { workspace = true, optional = true, features = ["posix-sem"] }
 
 [dev-dependencies]
 criterion = { workspace = true }

@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::core::db::data_frames::DataFrameError;
+use crate::core::db::data_frames::engine::TabularConn;
 use crate::core::df::tabular;
 use crate::core::v_latest::workspaces;
 use crate::model::LocalRepository;
@@ -38,7 +39,7 @@ pub async fn query_df_from_repo(
 }
 
 pub fn query_df(
-    conn: &duckdb::Connection,
+    conn: &TabularConn,
     sql: String,
     opts: Option<&DFOpts>,
 ) -> Result<DataFrame, DataFrameError> {
@@ -48,7 +49,7 @@ pub fn query_df(
 }
 
 pub fn export_df(
-    conn: &duckdb::Connection,
+    conn: &TabularConn,
     sql: String,
     opts: Option<&DFOpts>,
     tmp_path: &Path,

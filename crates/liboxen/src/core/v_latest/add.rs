@@ -2,7 +2,6 @@ use filetime::FileTime;
 use futures::stream::{self, Stream, StreamExt};
 use par_stream::prelude::*;
 use parking_lot::Mutex;
-use rocksdb::{DB, WriteBatch};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::mem;
 use std::path::{Path, PathBuf};
@@ -14,12 +13,12 @@ use walkdir::{DirEntry, WalkDir};
 
 use indicatif::{ProgressBar, ProgressStyle};
 
-use crate::constants::{OXEN_HIDDEN_DIR, STAGED_DIR};
+use crate::constants::OXEN_HIDDEN_DIR;
 use crate::core;
-use crate::core::db;
+use crate::core::db::kv::{KvEngine, KvEngineExt};
 use crate::core::oxenignore;
 use crate::core::staged::staged_db_manager::{
-    StagedDBManager, delete_empty_staged_ancestors, get_staged_db_manager,
+    StagedDBManager, delete_empty_staged_ancestors, get_staged_db_manager, staged_store,
 };
 use crate::error::{OxenError, PathBufError};
 use crate::model::LocalRepository;
@@ -43,7 +42,7 @@ use crate::core::v_latest::workspaces::files::{
 use crate::model::merkle_tree::node::{
     EMerkleTreeNode, FileNode, MerkleTreeNode, StagedMerkleTreeNode,
 };
-use crate::util::fs::{path_relative_to_dir, sync_filesystem};
+use crate::util::fs::path_relative_to_dir;
 
 const FILE_BATCH_SIZE: usize = 64;
 
@@ -115,7 +114,7 @@ impl StagedChanges {
     async fn write(
         &self,
         repo: &LocalRepository,
-        staged_db: &Arc<DB>,
+        staged_db: &Arc<dyn KvEngine>,
         version_store: &Arc<dyn VersionStore>,
         removed: HashSet<PathBuf>,
     ) -> Result<CumulativeStats, OxenError> {
@@ -149,65 +148,66 @@ impl StagedChanges {
 
         let (repo, db) = (repo.clone(), Arc::clone(staged_db));
         tasks::spawn_blocking(move || {
-            let mut batch = WriteBatch::default();
-            let mut stats = CumulativeStats::default();
-            let mut dirs: BTreeSet<PathBuf> = dirs.into_iter().collect();
-            let mut resolved = Vec::new();
-            let mut failures = Vec::new();
-            for (path, status, node, resolves_conflict) in entries {
-                if let Some(slot) = failed.get_mut(node.hash()) {
-                    let err = slot.take().unwrap_or_else(|| {
-                        OxenError::internal_error(
-                            "its version file could not be stored, as listed for a file with the same contents",
-                        )
-                    });
-                    failures.push((PathBufError::from(path), Box::new(err)));
-                    continue;
+            // Write-only, so the entries go straight into one atomic batch rather than through a
+            // transaction's read overlay, which this path stages far too many entries to afford.
+            let (stats, resolved, failures) = db.with_batch(|batch| {
+                let mut stats = CumulativeStats::default();
+                let mut dirs: BTreeSet<PathBuf> = dirs.into_iter().collect();
+                let mut resolved = Vec::new();
+                let mut failures = Vec::new();
+                for (path, status, node, resolves_conflict) in entries {
+                    if let Some(slot) = failed.get_mut(node.hash()) {
+                        let err = slot.take().unwrap_or_else(|| {
+                            OxenError::internal_error(
+                                "its version file could not be stored, as listed for a file with the same contents",
+                            )
+                        });
+                        failures.push((PathBufError::from(path), Box::new(err)));
+                        continue;
+                    }
+                    stats.total_files += 1;
+                    stats.total_bytes += node.num_bytes();
+                    *stats
+                        .data_type_counts
+                        .entry(node.data_type().clone())
+                        .or_insert(0) += 1;
+                    let entry = StagedMerkleTreeNode {
+                        status,
+                        node: MerkleTreeNode::from_file(node),
+                    };
+                    batch.put(
+                        path.to_string_lossy().as_bytes(),
+                        &rmp_serde::to_vec(&entry)?,
+                    );
+                    dirs.extend(path.ancestors().skip(1).map(Path::to_path_buf));
+                    if resolves_conflict {
+                        resolved.push(path);
+                    }
                 }
-                stats.total_files += 1;
-                stats.total_bytes += node.num_bytes();
-                *stats
-                    .data_type_counts
-                    .entry(node.data_type().clone())
-                    .or_insert(0) += 1;
-                let entry = StagedMerkleTreeNode {
-                    status,
-                    node: MerkleTreeNode::from_file(node),
-                };
-                batch.put(
-                    path.to_string_lossy().as_bytes(),
-                    rmp_serde::to_vec(&entry)?,
-                );
-                dirs.extend(path.ancestors().skip(1).map(Path::to_path_buf));
-                if resolves_conflict {
-                    resolved.push(path);
+                for dir in &dirs {
+                    let entry = StagedMerkleTreeNode {
+                        status: StagedEntryStatus::Added,
+                        node: MerkleTreeNode::default_dir_from_path(dir),
+                    };
+                    batch.put(dir.to_string_lossy().as_bytes(), &rmp_serde::to_vec(&entry)?);
                 }
-            }
-            for dir in &dirs {
-                let entry = StagedMerkleTreeNode {
-                    status: StagedEntryStatus::Added,
-                    node: MerkleTreeNode::default_dir_from_path(dir),
-                };
-                batch.put(dir.to_string_lossy().as_bytes(), rmp_serde::to_vec(&entry)?);
-            }
-            for path in &unstaged {
-                batch.delete(path.to_string_lossy().as_bytes());
-            }
-            db.write(batch)?;
+                for path in &unstaged {
+                    batch.delete(path.to_string_lossy().as_bytes());
+                }
+                Ok::<_, OxenError>((stats, resolved, failures))
+            })?;
             for path in &resolved {
                 repositories::merge::mark_conflict_as_resolved(&repo, path)?;
             }
             if !unstaged.is_empty() {
-                delete_empty_staged_ancestors(&db, &unstaged)?;
+                db.with_txn(|txn| delete_empty_staged_ancestors(txn, &unstaged))?;
             }
             // TODO: Count these removals in the totals `oxen add` prints
             if !removed.is_empty() {
                 log::trace!("removing paths: {removed:?}");
-                rm::stage_removal_of_deleted_paths(&removed, &repo, &db)?;
+                rm::stage_removal_of_deleted_paths(&removed, &repo, db.as_ref())?;
             }
-            // On Linux the `syncfs` writes the WAL out itself
-            db.flush_wal(!cfg!(target_os = "linux"))?;
-            sync_filesystem(db.path())?;
+            db.sync()?;
             if failures.is_empty() {
                 Ok(stats)
             } else {
@@ -283,21 +283,18 @@ pub async fn add<T: AsRef<Path>>(
     let version_store = repo.version_store();
 
     // Open the staged db once at the beginning and reuse the connection
-    let opts = db::key_val::opts::default();
-    let db_path = repo_path.join(OXEN_HIDDEN_DIR).join(STAGED_DIR);
-
-    let staged_db: Arc<DB> = Arc::new(DB::open(&opts, dunce::simplified(&db_path))?);
+    let staged_db = staged_store(&repo_path, repo.kv_backend());
 
     let _stats = add_files(repo, &repo_path, &expanded_paths, staged_db, &version_store).await?;
 
     Ok(())
 }
 
-pub async fn add_files(
+pub(crate) async fn add_files(
     repo: &LocalRepository,
     repo_path: &PathBuf,
     paths: &HashSet<PathBuf>, // We assume all paths provided are relative to the repo root
-    staged_db: Arc<DB>,
+    staged_db: Arc<dyn KvEngine>,
     version_store: &Arc<dyn VersionStore>,
 ) -> Result<CumulativeStats, OxenError> {
     log::debug!("add files got paths: {:?}", paths.len());
@@ -398,9 +395,7 @@ pub async fn add_dir_except(
     path: PathBuf,
     excluded_hashes: HashSet<MerkleHash>,
 ) -> Result<CumulativeStats, OxenError> {
-    let opts = db::key_val::opts::default();
-    let db_path = util::fs::oxen_hidden_dir(&repo.path).join(STAGED_DIR);
-    let staged_db = Arc::new(DB::open(&opts, dunce::simplified(&db_path))?);
+    let staged_db = staged_store(&repo.path, repo.kv_backend());
 
     // Get the version store from the repository
     let version_store = repo.version_store();
@@ -429,7 +424,7 @@ async fn process_add_dir(
     repo: &LocalRepository,
     repo_path: &Path,
     maybe_head_commit: &Option<Commit>,
-    staged_db: Arc<DB>,
+    staged_db: Arc<dyn KvEngine>,
     path: PathBuf,
     excluded_hashes: HashSet<MerkleHash>,
     gitignore: &Option<Gitignore>,
@@ -604,7 +599,7 @@ async fn process_add_dir(
                                             process_add_file(
                                                 &repo_path,
                                                 &file_status,
-                                                &staged_db,
+                                                staged_db.as_ref(),
                                                 &path,
                                                 &conflicts,
                                             )
@@ -751,7 +746,7 @@ async fn add_file_inner(
     repo_path: &PathBuf,
     maybe_head_commit: &Option<Commit>,
     path: &Path,
-    staged_db: &Arc<DB>,
+    staged_db: &Arc<dyn KvEngine>,
 ) -> Result<AddOutcome, OxenError> {
     let maybe_dir_node = if let Some(head_commit) = maybe_head_commit {
         let path = util::fs::path_relative_to_dir(path, repo_path)?;
@@ -772,7 +767,13 @@ async fn add_file_inner(
     let (repo_path, staged_db, path) =
         (repo_path.clone(), Arc::clone(staged_db), path.to_path_buf());
     tasks::spawn_blocking(move || {
-        process_add_file(&repo_path, &file_status, &staged_db, &path, &conflicts)
+        process_add_file(
+            &repo_path,
+            &file_status,
+            staged_db.as_ref(),
+            &path,
+            &conflicts,
+        )
     })
     .await?
 }
@@ -847,7 +848,7 @@ pub async fn determine_file_status(
 fn process_add_file(
     repo_path: &Path,         // Path to the repository
     file_status: &FileStatus, // All the metadata including if the file is added, modified, or deleted
-    staged_db: &DB,
+    staged_db: &dyn KvEngine,
     path: &Path, // Path to the file in the repository, or path defined by the user
     merge_conflicts: &HashSet<PathBuf>,
 ) -> Result<AddOutcome, OxenError> {
@@ -881,7 +882,7 @@ fn process_add_file(
     // keeps an entry staging its current content, such as one carrying a schema change
     if status == StagedEntryStatus::Unmodified {
         let key = relative_path.to_string_lossy();
-        let Some(value) = staged_db.get_pinned(key.as_bytes())? else {
+        let Some(value) = staged_db.get(key.as_bytes())? else {
             log::debug!("file has not changed - skipping add");
             return Ok(AddOutcome::Unchanged);
         };
@@ -1135,8 +1136,12 @@ pub fn add_file_node_and_parent_dir(
     staged_db_manager: &StagedDBManager,
     seen_dirs: &Arc<Mutex<HashSet<PathBuf>>>,
 ) -> Result<(), OxenError> {
-    staged_db_manager.upsert_file_node(&relative_path, status, file_node)?;
-    staged_db_manager.add_parent_directories(relative_path.as_ref(), seen_dirs)?;
+    staged_db_manager.upsert_file_node_with_parents(
+        relative_path.as_ref(),
+        status,
+        file_node,
+        seen_dirs,
+    )?;
     Ok(())
 }
 

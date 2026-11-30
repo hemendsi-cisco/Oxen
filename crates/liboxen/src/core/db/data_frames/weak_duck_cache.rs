@@ -29,19 +29,20 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use parking_lot::Mutex;
 
 use crate::core::db::data_frames::DataFrameError;
+use crate::core::db::data_frames::engine::TabularConn;
 use crate::core::db::weak_cache::WeakDbCache;
 
-/// A shared DuckDB connection slot, holding `None` while no connection is open.
+/// A shared connection slot, holding `None` while no connection is open.
 pub(super) type CachedConn = Arc<DuckSlot>;
 
 pub(super) struct DuckSlot {
-    conn: Mutex<Option<duckdb::Connection>>,
+    conn: Mutex<Option<TabularConn>>,
     // Never sends. Declared after `conn`, so its receiver disconnects only once `conn` has closed.
     _closed: Sender<()>,
 }
 
 impl Deref for DuckSlot {
-    type Target = Mutex<Option<duckdb::Connection>>;
+    type Target = Mutex<Option<TabularConn>>;
 
     fn deref(&self) -> &Self::Target {
         &self.conn
@@ -71,7 +72,7 @@ impl WeakDuckCache {
     pub(super) fn get_or_open(
         &self,
         path: &Path,
-        open: impl FnOnce() -> Result<duckdb::Connection, DataFrameError>,
+        open: impl FnOnce() -> Result<TabularConn, DataFrameError>,
     ) -> Result<CachedConn, DataFrameError> {
         self.inner
             .get_or_open(path, || self.new_slot(path, || open().map(Some)))
@@ -105,6 +106,7 @@ impl WeakDuckCache {
 
     /// The live slot for `path`, or `None` when neither a caller nor keep-warm holds one.
     #[cfg(test)]
+    #[cfg(feature = "duckdb")]
     pub(super) fn live_slot(&self, path: &Path) -> Option<CachedConn> {
         self.inner.live_handle(path)
     }
@@ -114,7 +116,7 @@ impl WeakDuckCache {
     fn new_slot<E>(
         &self,
         path: &Path,
-        open: impl FnOnce() -> Result<Option<duckdb::Connection>, E>,
+        open: impl FnOnce() -> Result<Option<TabularConn>, E>,
     ) -> Result<DuckSlot, E> {
         let previous = self.closed.lock().remove(path);
         if let Some(previous) = previous {

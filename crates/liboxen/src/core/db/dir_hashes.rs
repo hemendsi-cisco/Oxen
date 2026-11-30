@@ -1,1 +1,1 @@
-pub mod dir_hashes_db;
+pub mod dir_hashes_store;

@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use clap::{Arg, Command};
 use liboxen::command;
+use std::path::Path;
 
 use crate::cmd::RunCmd;
 
@@ -42,7 +43,7 @@ impl RunCmd for DbGetCmd {
         };
 
         let dtype = args.get_one::<String>("dtype").map(|x| x.as_str());
-        let value = command::db::get(path, key, dtype)?;
+        let value = command::db::get(Path::new(path), key, dtype)?;
         println!("{value}");
 
         Ok(())

@@ -29,6 +29,8 @@ pub mod workspaces;
 
 pub use add::add;
 pub use commits::commit;
-pub use init::{init, init_with_version_and_storage_config, init_with_version_default};
+pub use init::{
+    init, init_with_backends, init_with_version_and_storage_config, init_with_version_default,
+};
 pub use pull::{pull, pull_all, pull_remote_branch};
 pub use rm::rm;

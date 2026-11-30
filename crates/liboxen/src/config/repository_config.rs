@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use crate::constants::DEFAULT_VNODE_SIZE;
+use crate::core::db::RepoBackends;
+use crate::core::db::kv::KvBackend;
 use crate::core::db::merkle_node::MerkleNodeBackend;
 use crate::error::OxenError;
 use crate::model::{LocalRepository, Remote, RepoIdentity};
@@ -49,10 +51,17 @@ pub struct RepositoryConfig {
     /// Currently used only for remote mode
     pub workspace_name: Option<String>,
     pub workspaces: Option<Vec<String>>,
-    /// Which engine backs this repo's Merkle node store. Always LMDB for a repo this build writes.
-    /// A repo recording `filesystem`, or recording nothing and holding a filesystem node tree, is
-    /// refused on load (see `create_merkle_node_store`).
+    /// Which engine backs this repo's Merkle node store, written when the repo is created and
+    /// rewritten by `backend_migration::migrate_repo`. A repo recording `filesystem`, or recording
+    /// nothing and holding a filesystem node tree, is refused on load (see
+    /// `create_merkle_node_store`).
     pub merkle_node_backend: Option<MerkleNodeBackend>,
+    /// Which engine backs this repo's key-value metadata stores: refs, staged entries, the
+    /// workspace name index, the merge-conflict store, and the commit-count cache. A config that
+    /// predates the field records nothing, which reads as the engine such a repo was written on
+    /// (see `KvBackend::default`). A repo whose stores are not on the engine recorded here is
+    /// refused on load, rather than read as one with no branches and nothing staged.
+    pub key_value_backend: Option<KvBackend>,
     /// Who this repository is, independent of where it sits. `None` for repos created before the
     /// server recorded identity, which carry none until the backfill migration writes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -61,9 +70,10 @@ pub struct RepositoryConfig {
 
 impl Default for RepositoryConfig {
     /// Default matches what `oxen init` writes to a fresh repo's `config.toml`: the current
-    /// repo-format version, the default vnode size, the LMDB merkle node backend, and `None` for
-    /// every other per-repo override. A config *loaded* from disk that predates the
-    /// `merkle_node_backend` field deserializes it as `None` (not via this default).
+    /// repo-format version, the default vnode size, the LMDB merkle node backend, the default
+    /// key-value backend, and `None` for every other per-repo override. A config *loaded* from
+    /// disk that predates the `merkle_node_backend` or `key_value_backend` field deserializes it
+    /// as `None` (not via this default).
     fn default() -> Self {
         RepositoryConfig {
             remote_name: None,
@@ -77,7 +87,8 @@ impl Default for RepositoryConfig {
             remote_mode: None,
             workspace_name: None,
             workspaces: None,
-            merkle_node_backend: Some(MerkleNodeBackend::Lmdb),
+            merkle_node_backend: Some(RepoBackends::default().merkle_node),
+            key_value_backend: Some(RepoBackends::default().key_value),
             identity: None,
         }
     }
@@ -135,6 +146,7 @@ impl RepositoryConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::db::kv::KvBackend;
     use crate::storage::StorageKind;
     use std::path::PathBuf;
     use uuid::Uuid;
@@ -148,6 +160,18 @@ mod tests {
     #[test]
     fn missing_merkle_node_backend_deserializes_to_none() {
         assert_eq!(parse("remotes = []\n").merkle_node_backend, None);
+    }
+
+    /// Same for `key_value_backend`: a config written before the field records nothing, and the
+    /// repo keeps reading on the engine its stores were written with.
+    #[test]
+    fn missing_key_value_backend_deserializes_to_none() {
+        assert_eq!(parse("remotes = []\n").key_value_backend, None);
+        assert_eq!(
+            parse("remotes = []\nkey_value_backend = \"lmdb\"\n").key_value_backend,
+            Some(KvBackend::Lmdb),
+            "a recorded backend is read back as itself"
+        );
     }
 
     #[test]

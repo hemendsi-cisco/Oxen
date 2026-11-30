@@ -5,8 +5,8 @@ disallowed-methods = [
     { path = "std::fs::canonicalize", reason = "Use `liboxen::util::fs::canonicalize` — it falls back to `std::path::absolute` on filesystems that don't support canonicalization (e.g. Windows imdisk ramdisks used in the test suite)." },
     { path = "std::path::Path::canonicalize", reason = "Use `liboxen::util::fs::canonicalize` — it falls back to `std::path::absolute` on filesystems that don't support canonicalization (e.g. Windows imdisk ramdisks used in the test suite)." },
 
-    { path = "duckdb::Connection::open", reason = "Open DuckDB connections via `df_db::open_duckdb_connection` so connection-level configuration is applied in one place." },
-    { path = "duckdb::Connection::open_with_flags", reason = "Open DuckDB connections via `df_db::open_duckdb_connection` or `df_db::open_hardened_query_connection` so connection-level config (the thread cap, and for hardened connections external access off, extensions off, locked) stays in one place." },
+    { path = "duckdb::Connection::open", reason = "Open connections through the tabular seam, `TabularConn::open` — it is the one place the engine is named, so a build without it still compiles." },
+    { path = "duckdb::Connection::open_with_flags", reason = "Open connections through the tabular seam, `TabularConn::open` — it applies the connection-level config (the thread cap, and for hardened connections external access off, extensions off, locked) in one place, and is the one place the engine is named." },
 
     # Spawning off the calling task without the caller's context: the request's tracing span and its Sentry hub.
     { path = "tokio::task::spawn_blocking", reason = "Use the crate's `tasks::spawn_blocking` (`liboxen::tasks` in liboxen, `crate::tasks` in oxen-server), which carries the caller's tracing span and Sentry hub onto the blocking pool." },

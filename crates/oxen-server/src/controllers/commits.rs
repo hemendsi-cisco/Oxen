@@ -2,6 +2,7 @@ use liboxen::constants;
 use liboxen::constants::DIR_HASHES_DIR;
 use liboxen::constants::DIRS_DIR;
 use liboxen::constants::HISTORY_DIR;
+use liboxen::core::db::dir_hashes::dir_hashes_store;
 
 use liboxen::core::repo_locks;
 use liboxen::error::OxenError;
@@ -16,6 +17,7 @@ use liboxen::view::MerkleHashesResponse;
 use liboxen::view::branch::BranchName;
 use liboxen::view::entries::ListCommitEntryResponse;
 use liboxen::view::tree::merkle_hashes::MerkleHashes;
+use liboxen::view::{CommitDirHashes, CommitsDirHashes, CommitsDirHashesResponse};
 use liboxen::view::{
     CommitResponse, ListCommitResponse, PaginatedCommits, Pagination, PathHistoryPage,
     RootCommitResponse, StatusMessage,
@@ -330,6 +332,112 @@ pub async fn parents(req: HttpRequest) -> actix_web::Result<HttpResponse, OxenHt
     }))
 }
 
+/// The commits a `base..head` range covers, or every commit from a bare revision back to the
+/// first.
+fn commits_in_range(
+    repository: &LocalRepository,
+    range: (String, Option<String>),
+) -> Result<Vec<Commit>, OxenError> {
+    match range {
+        (base_commit_id, Some(head_commit_id)) => {
+            let base_commit = repositories::revisions::get(repository, &base_commit_id)?
+                .ok_or_else(|| OxenError::RevisionNotFound(base_commit_id.into()))?;
+            let head_commit = repositories::revisions::get(repository, &head_commit_id)?
+                .ok_or_else(|| OxenError::RevisionNotFound(head_commit_id.into()))?;
+            repositories::commits::list_between(repository, &base_commit, &head_commit)
+        }
+        (revision, None) => repositories::commits::list_from(repository, &revision),
+    }
+}
+
+/// Download dir hashes
+#[tracing::instrument(skip_all)]
+#[utoipa::path(
+    get,
+    path = "/api/repos/{namespace}/{repo_name}/commits/{base_head}/dir_hashes",
+    tag = "Commits",
+    description = "Directory hashes for a commit range, as the hashes themselves rather than the key-value store's files.",
+    params(
+        ("namespace" = String, Path, description = "Namespace of the repository", example = "ox"),
+        ("repo_name" = String, Path, description = "Name of the repository", example = "ImageNet-1k"),
+        ("base_head" = String, Path, description = "Commit ID range (base..head) or single commit ID", example = "abc1234..84c76a5"),
+    ),
+    responses(
+        (status = 200, description = "Dir hashes for each commit in the range", body = CommitsDirHashesResponse),
+        (status = 400, description = "Invalid base_head format"),
+        (status = 404, description = "Repository or commit not found")
+    )
+)]
+pub async fn download_dir_hashes(
+    req: HttpRequest,
+) -> actix_web::Result<HttpResponse, OxenHttpError> {
+    let app_data = app_data(&req)?;
+    let namespace = path_param(&req, "namespace")?.to_string();
+    let name = path_param(&req, "repo_name")?.to_string();
+    let base_head = path_param(&req, "base_head")?.to_string();
+    let repository = get_repo_async(app_data, &namespace, &name).await?;
+
+    // base..head reads a range of commits; a bare revision reads from it back to the first commit.
+    let range = maybe_parse_two_dot(&base_head)?;
+
+    // Resolving revisions, walking history, and reading each commit's dir hashes are all sync
+    // key-value work, and opening the commit-count cache can spin for the whole LOCK-retry window.
+    let commits = tasks::spawn_blocking(move || -> Result<Vec<CommitDirHashes>, OxenError> {
+        let commits = commits_in_range(&repository, range)?;
+        commits
+            .iter()
+            .map(|commit| dir_hashes_store::to_wire(&repository, &commit.id))
+            .collect()
+    })
+    .await
+    .map_err(OxenError::from)??;
+
+    Ok(HttpResponse::Ok().json(CommitsDirHashesResponse {
+        status: StatusMessage::resource_found(),
+        commits,
+    }))
+}
+
+/// Upload dir hashes
+#[tracing::instrument(skip_all)]
+#[utoipa::path(
+    post,
+    path = "/api/repos/{namespace}/{repo_name}/commits/dir_hashes",
+    tag = "Commits",
+    description = "Store directory hashes for one or more commits.",
+    params(
+        ("namespace" = String, Path, description = "Namespace of the repository", example = "ox"),
+        ("repo_name" = String, Path, description = "Name of the repository", example = "ImageNet-1k"),
+    ),
+    request_body = CommitsDirHashes,
+    responses(
+        (status = 200, description = "Dir hashes stored"),
+        (status = 404, description = "Repository not found")
+    )
+)]
+pub async fn upload_dir_hashes(
+    req: HttpRequest,
+    body: web::Json<CommitsDirHashes>,
+) -> actix_web::Result<HttpResponse, OxenHttpError> {
+    let app_data = app_data(&req)?;
+    let namespace = path_param(&req, "namespace")?.to_string();
+    let name = path_param(&req, "repo_name")?.to_string();
+    let repo = get_repo_async(app_data, &namespace, &name).await?;
+    let _write = repo_locks::begin_write(&repo)?;
+
+    let commits = body.into_inner().commits;
+    tasks::spawn_blocking(move || -> Result<(), OxenError> {
+        for commit in &commits {
+            dir_hashes_store::from_wire(&repo, commit)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(OxenError::from)??;
+
+    Ok(HttpResponse::Ok().json(StatusMessage::resource_created()))
+}
+
 /// Download dir hashes DB
 #[tracing::instrument(skip_all)]
 #[utoipa::path(
@@ -424,6 +532,8 @@ fn compress_commits(
     repository: &LocalRepository,
     commits: &[Commit],
 ) -> Result<Vec<u8>, OxenError> {
+    dir_hashes_store::check_transferable(repository)?;
+
     // Tar and gzip all the commit dir_hashes db directories
     let enc = GzEncoder::new(Vec::new(), Compression::default());
     let mut tar = tar::Builder::new(enc);
@@ -462,6 +572,8 @@ fn compress_commits(
 
 // Allow downloading of sub-dirs for efficiency
 fn compress_commit(repository: &LocalRepository, commit: &Commit) -> Result<Vec<u8>, OxenError> {
+    dir_hashes_store::check_transferable(repository)?;
+
     // Tar and gzip the commit db directory
     // zip up the rocksdb in history dir, and download from server
     let commit_dir = util::fs::oxen_hidden_dir(&repository.path)
@@ -600,6 +712,7 @@ pub async fn upload_chunk(
     let name = path_param(&req, "repo_name")?.to_string();
     let repo = get_repo_async(app_data, &namespace, &name).await?;
     let _write = repo_locks::begin_write(&repo)?;
+    dir_hashes_store::check_transferable(&repo)?;
 
     let hidden_dir = util::fs::oxen_hidden_dir(&repo.path);
     let id = query.hash.clone();
@@ -781,6 +894,7 @@ pub async fn upload(
         bytes.len(),
         repo.path.display()
     );
+    dir_hashes_store::check_transferable(&repo)?;
     let hidden_dir = util::fs::oxen_hidden_dir(&repo.path);
     tasks::spawn_blocking(move || unpack_commit_archive(&hidden_dir, &bytes))
         .await

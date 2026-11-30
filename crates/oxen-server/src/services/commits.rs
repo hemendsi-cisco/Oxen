@@ -20,6 +20,10 @@ pub fn commits() -> Scope {
             "/missing",
             web::post().to(controllers::commits::list_missing),
         )
+        .route(
+            "/dir_hashes",
+            web::post().to(controllers::commits::upload_dir_hashes),
+        )
         .route("/{commit_id}", web::get().to(controllers::commits::show))
         .route(
             "/{commit_id}/complete",
@@ -40,5 +44,9 @@ pub fn commits() -> Scope {
         .route(
             "/{base_head}/download_dir_hashes_db",
             web::get().to(controllers::commits::download_dir_hashes_db),
+        )
+        .route(
+            "/{base_head}/dir_hashes",
+            web::get().to(controllers::commits::download_dir_hashes),
         )
 }

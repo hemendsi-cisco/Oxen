@@ -4,10 +4,8 @@ use crate::model::{Commit, LocalRepository};
 use crate::util;
 use crate::util::fs::AtomicFile;
 
-pub mod entry_merge_conflict_db_reader;
+pub(crate) mod conflict_store;
 pub mod entry_merge_conflict_reader;
-pub mod entry_merge_conflict_writer;
-pub mod node_merge_conflict_db_reader;
 pub mod node_merge_conflict_reader;
 pub mod node_merge_conflict_writer;
 

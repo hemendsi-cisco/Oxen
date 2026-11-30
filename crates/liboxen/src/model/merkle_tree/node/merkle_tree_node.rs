@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use super::*;
 use crate::core::db::merkle_node::MerkleNodeDB;
+use crate::core::db::merkle_node::merkle_node_db::MerkleDbError;
 use crate::error::OxenError;
 use crate::model::{LocalRepository, MerkleHash, MerkleTreeNodeType};
 
@@ -24,10 +25,16 @@ impl MerkleTreeNode {
     /// Create an empty root node with a hash
     pub fn from_hash(repo: &LocalRepository, hash: &MerkleHash) -> Result<Self, OxenError> {
         let store = repo.merkle_node_store();
-        if !store.exists(hash)? {
-            return Err(OxenError::MerkleNodeNotFound(hash.to_hex_hash()));
-        }
-        let node_db = MerkleNodeDB::open_read_only(store, hash)?;
+        // Opening reports an absent node, so there is no separate existence check to pay a read
+        // for. A node's two blobs are written in one transaction, so the `node` blob being there
+        // means the node is.
+        let node_db = match MerkleNodeDB::open_read_only(store, hash) {
+            Ok(node_db) => node_db,
+            Err(MerkleDbError::MissingNodeDir(_)) => {
+                return Err(OxenError::MerkleNodeNotFound(hash.to_hex_hash()));
+            }
+            Err(err) => return Err(err.into()),
+        };
         let parent_id = node_db.parent_id;
         Ok(MerkleTreeNode {
             hash: *hash,
@@ -45,11 +52,16 @@ impl MerkleTreeNode {
         // the node files. For example, when working in a subtree clone. However, parse/IO errors
         // from an existing node DO still propagate.
         let store = repo.merkle_node_store();
-        if !store.exists(hash)? {
-            log::warn!("no child node db: {hash:?}");
-            return Ok(Vec::new());
-        }
-        let mut node_db = MerkleNodeDB::open_read_only(store, hash)?;
+        // Both blobs come out of one read of the store, and an absent node surfaces from the open
+        // rather than from an existence check reading the store again first.
+        let mut node_db = match MerkleNodeDB::open_read_only_with_children(store, hash) {
+            Ok(node_db) => node_db,
+            Err(MerkleDbError::MissingNodeDir(_)) => {
+                log::warn!("no child node db: {hash:?}");
+                return Ok(Vec::new());
+            }
+            Err(err) => return Err(err.into()),
+        };
         Ok(node_db.map()?)
     }
 

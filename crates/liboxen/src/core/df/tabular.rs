@@ -1,5 +1,4 @@
 use bytes::Bytes;
-use duckdb::ToSql;
 use polars::io::cloud::CloudOptions;
 use polars::io::csv::read::count_rows_from_slice_par;
 use polars::io::json::remove_bom;
@@ -15,6 +14,7 @@ use std::num::NonZeroUsize;
 
 use crate::constants;
 use crate::constants::EXCLUDE_OXEN_COLS;
+use crate::core::db::data_frames::engine::{TimeUnit as TabularTimeUnit, Value as TabularValue};
 use crate::core::df::filter::DFLogicalOp;
 use crate::core::df::pretty_print;
 use crate::core::df::sql;
@@ -916,36 +916,35 @@ fn struct_array_to_json(
     }
 }
 
-fn polars_time_unit_to_duckdb(tu: TimeUnit) -> duckdb::types::TimeUnit {
+fn polars_time_unit_to_tabular(tu: TimeUnit) -> TabularTimeUnit {
     match tu {
-        TimeUnit::Nanoseconds => duckdb::types::TimeUnit::Nanosecond,
-        TimeUnit::Microseconds => duckdb::types::TimeUnit::Microsecond,
-        TimeUnit::Milliseconds => duckdb::types::TimeUnit::Millisecond,
+        TimeUnit::Nanoseconds => TabularTimeUnit::Nanosecond,
+        TimeUnit::Microseconds => TabularTimeUnit::Microsecond,
+        TimeUnit::Milliseconds => TabularTimeUnit::Millisecond,
     }
 }
 
-pub fn value_to_tosql(value: AnyValue) -> Box<dyn ToSql> {
+/// `value` as a parameter to bind to a SQL statement. Lists and structs bind as their JSON,
+/// which the tabular engine casts back to the column's own type.
+pub fn value_to_param(value: AnyValue) -> TabularValue {
     match value {
-        AnyValue::String(s) => Box::new(s.to_string()),
-        AnyValue::StringOwned(s) => Box::new(s.to_string()),
-        AnyValue::Int32(n) => Box::new(n),
-        AnyValue::Int64(n) => Box::new(n),
-        AnyValue::Float32(f) => Box::new(f),
-        AnyValue::Float64(f) => Box::new(f),
-        AnyValue::Boolean(b) => Box::new(b),
-        AnyValue::Null => Box::new(None::<i32>),
-        AnyValue::Datetime(val, tu, _tz) => Box::new(duckdb::types::Value::Timestamp(
-            polars_time_unit_to_duckdb(tu),
-            val,
-        )),
-        AnyValue::DatetimeOwned(val, tu, _tz) => Box::new(duckdb::types::Value::Timestamp(
-            polars_time_unit_to_duckdb(tu),
-            val,
-        )),
-        AnyValue::List(l) => Box::new(series_to_json_array(&l).to_string()),
+        AnyValue::String(s) => TabularValue::Text(s.to_string()),
+        AnyValue::StringOwned(s) => TabularValue::Text(s.to_string()),
+        AnyValue::Int32(n) => TabularValue::I32(n),
+        AnyValue::Int64(n) => TabularValue::I64(n),
+        AnyValue::Float32(f) => TabularValue::F32(f),
+        AnyValue::Float64(f) => TabularValue::F64(f),
+        AnyValue::Boolean(b) => TabularValue::Bool(b),
+        AnyValue::Null => TabularValue::Null,
+        AnyValue::Datetime(val, tu, _tz) => {
+            TabularValue::Timestamp(polars_time_unit_to_tabular(tu), val)
+        }
+        AnyValue::DatetimeOwned(val, tu, _tz) => {
+            TabularValue::Timestamp(polars_time_unit_to_tabular(tu), val)
+        }
+        AnyValue::List(l) => TabularValue::Text(series_to_json_array(&l).to_string()),
         AnyValue::StructOwned(s) => {
-            let json_value = any_val_to_json(AnyValue::StructOwned(s));
-            Box::new(json_value.to_string())
+            TabularValue::Text(any_val_to_json(AnyValue::StructOwned(s)).to_string())
         }
         other => panic!("Unsupported dtype: {other:?}"),
     }

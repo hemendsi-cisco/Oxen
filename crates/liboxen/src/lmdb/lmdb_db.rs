@@ -120,15 +120,25 @@ impl LmdbDb {
     /// Iterate the entries whose key starts with `prefix`, in key byte order, borrowing each key
     /// and value from the txn. The borrowed items cannot outlive the txn: copy anything that has to
     /// be kept.
+    ///
+    /// An empty prefix iterates every entry, which is what it means for every key to start with
+    /// it.
     pub(crate) fn prefix_iter<'txn>(
         &self,
         txn: &'txn RoTxn<'_, WithoutTls>,
         prefix: &[u8],
     ) -> Result<LmdbDbPrefixIter<'txn>, LmdbLayerError> {
-        let inner = self
-            .db
-            .prefix_iter(txn, prefix)
-            .map_err(LmdbLayerError::Read)?;
+        // LMDB rejects a zero-length key outright (`MDB_BAD_VALSIZE`), so the seek a prefix scan
+        // normally starts from cannot express "every key" and a full iteration stands in.
+        let inner = if prefix.is_empty() {
+            PrefixIterInner::All(self.db.iter(txn).map_err(LmdbLayerError::Read)?)
+        } else {
+            PrefixIterInner::Prefix(
+                self.db
+                    .prefix_iter(txn, prefix)
+                    .map_err(LmdbLayerError::Read)?,
+            )
+        };
         Ok(LmdbDbPrefixIter { inner })
     }
 }
@@ -176,14 +186,23 @@ impl<'txn> Iterator for LmdbDbKeysIter<'txn> {
 /// Iterator over the entries of a [`LmdbDb`] whose key starts with a prefix, yielding each key and
 /// value borrowed from the txn's mapped pages.
 pub(crate) struct LmdbDbPrefixIter<'txn> {
-    inner: RoPrefix<'txn, HeedBytes, HeedBytes>,
+    inner: PrefixIterInner<'txn>,
+}
+
+enum PrefixIterInner<'txn> {
+    All(RoIter<'txn, HeedBytes, HeedBytes>),
+    Prefix(RoPrefix<'txn, HeedBytes, HeedBytes>),
 }
 
 impl<'txn> Iterator for LmdbDbPrefixIter<'txn> {
     type Item = Result<(&'txn [u8], &'txn [u8]), LmdbLayerError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        Some(self.inner.next()?.map_err(LmdbLayerError::Read))
+        let item = match &mut self.inner {
+            PrefixIterInner::All(iter) => iter.next()?,
+            PrefixIterInner::Prefix(iter) => iter.next()?,
+        };
+        Some(item.map_err(LmdbLayerError::Read))
     }
 }
 
@@ -300,6 +319,18 @@ mod tests {
             "a prefix scan yields exactly the keys starting with the prefix, in key order"
         );
         assert!(prefixed(b"d").is_empty(), "no key starts with d");
+        // LMDB rejects the zero-length key a seek would need here, so the empty prefix is served
+        // by a full iteration instead of surfacing `MDB_BAD_VALSIZE`.
+        assert_eq!(
+            prefixed(b""),
+            vec![
+                Bytes::from_static(b"a"),
+                Bytes::from_static(b"b"),
+                Bytes::from_static(b"ba"),
+                Bytes::from_static(b"c"),
+            ],
+            "every key starts with the empty prefix"
+        );
     }
 
     #[test]

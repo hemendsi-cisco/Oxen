@@ -825,7 +825,7 @@ mod tests {
             manager.with_conn(|conn| {
                 conn.execute(
                     &format!("DROP TABLE \"{}\"", liboxen::constants::INDEX_META_TABLE),
-                    [],
+                    &[],
                 )?;
                 Ok(())
             })

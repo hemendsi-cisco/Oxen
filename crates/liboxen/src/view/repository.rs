@@ -1,4 +1,6 @@
 use super::{DataTypeCount, StatusMessage};
+use crate::core::db::kv::KvBackend;
+use crate::core::db::merkle_node::MerkleNodeBackend;
 use crate::model::parsed_resource::ParsedResourceView;
 use crate::model::{Commit, EntryDataType};
 use crate::storage::StorageKind;
@@ -25,6 +27,13 @@ pub struct RepositoryView {
     /// identity backfill has not run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_uuid: Option<Uuid>,
+    /// The engines the server holds this repository's metadata on, which a clone puts its own
+    /// stores on so that both ends read the same repository the same way. `None` from a server
+    /// too old to report them, which leaves the clone on its own defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_value_backend: Option<KvBackend>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merkle_node_backend: Option<MerkleNodeBackend>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
@@ -66,6 +75,13 @@ pub struct RepositoryCreationView {
     /// identity backfill has not run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_uuid: Option<Uuid>,
+    /// The engines the server holds this repository's metadata on, which a clone puts its own
+    /// stores on so that both ends read the same repository the same way. `None` from a server
+    /// too old to report them, which leaves the clone on its own defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_value_backend: Option<KvBackend>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merkle_node_backend: Option<MerkleNodeBackend>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
@@ -249,6 +265,8 @@ mod tests {
                 min_version: Some("0.0.0".to_string()),
                 is_empty: false,
                 storage_kind: StorageKind::S3,
+                key_value_backend: None,
+                merkle_node_backend: None,
                 repo_uuid: None,
             },
             size: 42,
@@ -304,6 +322,8 @@ mod tests {
             min_version: Some("0.0.0".to_string()),
             storage_kind: StorageKind::S3,
             repo_uuid: None,
+            key_value_backend: None,
+            merkle_node_backend: None,
         };
         let json = serde_json::to_value(&view).expect("view should serialize");
         assert_eq!(json["storage_kind"], "s3");
@@ -324,6 +344,8 @@ mod tests {
                 min_version: Some("0.0.0".to_string()),
                 is_empty: false,
                 storage_kind: StorageKind::S3,
+                key_value_backend: None,
+                merkle_node_backend: None,
                 repo_uuid: None,
             },
             size: 1_073_741_824,

@@ -1,10 +1,8 @@
-use rocksdb::IteratorMode;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::str;
 
-use crate::core::db::dir_hashes::dir_hashes_db::{
-    dir_hash_db_path, dir_hash_db_path_from_commit_id, with_dir_hash_db_manager,
+use crate::core::db::dir_hashes::dir_hashes_store::{
+    DirHashes, dir_hash_db_path, dir_hash_db_path_from_commit_id,
 };
 use crate::model::merkle_tree::node::EMerkleTreeNode;
 
@@ -27,47 +25,10 @@ impl CommitMerkleTree {
         repo: &LocalRepository,
         commit: &Commit,
     ) -> Result<HashMap<PathBuf, MerkleHash>, OxenError> {
-        let dir_hashes = with_dir_hash_db_manager(repo, &commit.id, |dir_hashes_db| {
-            let mut dir_hashes = HashMap::new();
-            let iterator = dir_hashes_db.iterator(IteratorMode::Start);
-            for item in iterator {
-                match item {
-                    Ok((key, value)) => {
-                        let key = str::from_utf8(&key)?;
-                        let value = str::from_utf8(&value)?;
-                        let hash = value.parse()?;
-                        // Heal legacy keys written with backslashes by a Windows client: repo
-                        // paths are slash-separated, and a backslash key never matches the
-                        // slash-based path a lookup asks for.
-                        let key = crate::util::fs::linux_path_str(key);
-                        // Heal legacy keys with a trailing slash, which a workspace directory
-                        // move wrote for the moved directory. `PathBuf` compares `dir/` equal to
-                        // `dir`, so when a later commit stored `dir` too, whichever loaded last
-                        // would win; the `dir` key is the one that commit kept current.
-                        match key.strip_suffix('/') {
-                            Some(dir) => {
-                                dir_hashes.entry(PathBuf::from(dir)).or_insert(hash);
-                            }
-                            None => {
-                                dir_hashes.insert(PathBuf::from(key), hash);
-                            }
-                        }
-                    }
-                    _ => {
-                        return Err(OxenError::basic_str(
-                            "Could not read iterate over db values",
-                        ));
-                    }
-                }
-            }
-
-            Ok(dir_hashes)
-        })?;
-
-        Ok(dir_hashes)
+        DirHashes::open_existing(repo, &commit.id)?.read_all()
     }
 
-    pub fn dir_hash_db_path_from_commit_id(repo: &LocalRepository, commit_id: &String) -> PathBuf {
+    pub fn dir_hash_db_path_from_commit_id(repo: &LocalRepository, commit_id: &str) -> PathBuf {
         dir_hash_db_path_from_commit_id(repo, commit_id)
     }
 
@@ -616,12 +577,7 @@ impl CommitMerkleTree {
         } else {
             path
         };
-        let key = crate::util::fs::linux_path_str(&path.to_string_lossy());
-        let point_get =
-            with_dir_hash_db_manager(repo, &commit.id, |db| match db.get(key.as_bytes())? {
-                Some(value) => Ok(Some(str::from_utf8(&value)?.parse()?)),
-                None => Ok(None),
-            })?;
+        let point_get = DirHashes::open_existing(repo, &commit.id)?.get(path)?;
         if point_get.is_some() {
             return Ok(point_get);
         }
@@ -1269,12 +1225,11 @@ impl CommitMerkleTree {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::test;
 
-    use rocksdb::DB;
     use std::path::PathBuf;
 
-    use crate::core::v_latest::index::CommitMerkleTree;
     use crate::error::OxenError;
     use crate::model::MerkleTreeNodeType;
     use crate::repositories;
@@ -1308,24 +1263,11 @@ mod tests {
             let assets_hash = healthy[&assets];
 
             // Rewrite the slash key as a backslash key, mimicking a Windows-authored index.
-            let db_path =
-                crate::core::db::dir_hashes::dir_hashes_db::dir_hash_db_path_from_commit_id(
-                    &repo, &commit.id,
-                );
-            crate::core::db::dir_hashes::dir_hashes_db::remove_from_cache_with_children(&db_path)?;
-            {
-                let opts = crate::core::db::key_val::opts::default();
-                let db: DB = DB::open(&opts, &db_path)?;
-                crate::core::db::key_val::str_val_db::delete(&db, "assets/characters")?;
-                crate::core::db::key_val::str_val_db::put(
-                    &db,
-                    "assets\\characters",
-                    &hash.to_string(),
-                )?;
-                // A stale second spelling of `assets`, beside the current `assets` key.
-                crate::core::db::key_val::str_val_db::put(&db, "assets/", &hash.to_string())?;
-            }
-            crate::core::db::dir_hashes::dir_hashes_db::remove_from_cache_with_children(&db_path)?;
+            let dir_hashes = DirHashes::open_existing(&repo, &commit.id)?;
+            dir_hashes.delete(&nested)?;
+            dir_hashes.put_raw_key("assets\\characters", hash)?;
+            // A stale second spelling of `assets`, beside the current `assets` key.
+            dir_hashes.put_raw_key("assets/", hash)?;
 
             let healed = CommitMerkleTree::dir_hashes(&repo, &commit)?;
             assert!(

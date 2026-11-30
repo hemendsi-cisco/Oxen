@@ -1,7 +1,5 @@
 use std::collections::HashMap;
 
-use duckdb::ToSql;
-use duckdb::arrow::array::RecordBatch;
 use polars::frame::DataFrame;
 // use sql_query_builder as sql;
 
@@ -9,13 +7,14 @@ use crate::constants::{OXEN_COLS, OXEN_ID_COL, OXEN_ROW_ID_COL};
 
 use crate::constants::TABLE_NAME;
 use crate::core::db::data_frames::DataFrameError;
+use crate::core::db::data_frames::engine::{TabularConn, Value};
 use crate::core::db::data_frames::workspace_df_db::schema_without_oxen_cols;
 use crate::core::df::tabular;
 use crate::model::data_frame::schema::DataType;
 
 use super::df_db;
 
-pub fn append_row(conn: &duckdb::Connection, df: &DataFrame) -> Result<DataFrame, DataFrameError> {
+pub fn append_row(conn: &TabularConn, df: &DataFrame) -> Result<DataFrame, DataFrameError> {
     let table_schema = schema_without_oxen_cols(conn, TABLE_NAME)?;
     let df_schema = df.schema();
 
@@ -37,8 +36,7 @@ pub fn append_row(conn: &duckdb::Connection, df: &DataFrame) -> Result<DataFrame
     // insert a row of all defaults rather than building an empty INSERT.
     if df.height() == 0 || df_names.is_empty() {
         let sql = format!("INSERT INTO {TABLE_NAME} DEFAULT VALUES RETURNING *");
-        let result_set: Vec<RecordBatch> = conn.prepare(&sql)?.query_arrow([])?.collect();
-        return without_row_id_col(df_db::record_batches_to_polars_df(result_set)?);
+        return without_row_id_col(conn.query_df(&sql, &[])?);
     }
 
     let df = df.select(&df_names)?;
@@ -64,7 +62,7 @@ fn without_row_id_col(df: DataFrame) -> Result<DataFrame, DataFrameError> {
 }
 
 pub fn modify_row(
-    conn: &duckdb::Connection,
+    conn: &TabularConn,
     df: &mut DataFrame,
     uuid: &str,
 ) -> Result<DataFrame, DataFrameError> {
@@ -97,7 +95,7 @@ pub fn modify_row(
         let row = df_db::select_raw_with_params(
             conn,
             &format!("SELECT * FROM {TABLE_NAME} WHERE \"{OXEN_ID_COL}\" = ?"),
-            [uuid],
+            &[uuid.into()],
         )?;
         if row.height() == 0 {
             return Err(DataFrameError::MissingDataFrame(uuid.to_string()));
@@ -113,7 +111,7 @@ pub fn modify_row(
 }
 
 pub fn modify_rows(
-    conn: &duckdb::Connection,
+    conn: &TabularConn,
     row_map: HashMap<String, DataFrame>,
 ) -> Result<DataFrame, DataFrameError> {
     let table_schema = schema_without_oxen_cols(conn, TABLE_NAME)?;
@@ -147,7 +145,7 @@ pub fn modify_rows(
         let current_row = df_db::select_raw_with_params(
             conn,
             &format!("SELECT * FROM {TABLE_NAME} WHERE \"{OXEN_ID_COL}\" = ?"),
-            [row_id.as_str()],
+            &[row_id.into()],
         )?;
         // Fail before ANY row is written: proceeding with a missing id would
         // let the batch UPDATE run for the other rows and then error on the
@@ -186,13 +184,13 @@ pub fn modify_rows(
     without_row_id_col(result)
 }
 
-pub fn delete_row(conn: &duckdb::Connection, uuid: &str) -> Result<DataFrame, DataFrameError> {
+pub fn delete_row(conn: &TabularConn, uuid: &str) -> Result<DataFrame, DataFrameError> {
     // The id is bound, not interpolated, so a request-supplied id can't alter
     // the predicate and delete unrelated rows.
     let row_to_delete = df_db::select_raw_with_params(
         conn,
         &format!("SELECT * FROM {TABLE_NAME} WHERE \"{OXEN_ID_COL}\" = ?"),
-        [uuid],
+        &[uuid.into()],
     )?;
     if row_to_delete.height() == 0 {
         return Err(DataFrameError::MissingDataFrame(uuid.to_string()));
@@ -200,15 +198,15 @@ pub fn delete_row(conn: &duckdb::Connection, uuid: &str) -> Result<DataFrame, Da
 
     conn.execute(
         &format!("DELETE FROM {TABLE_NAME} WHERE \"{OXEN_ID_COL}\" = ?"),
-        [uuid],
+        &[uuid.into()],
     )?;
 
     without_row_id_col(row_to_delete)
 }
 
-/// Insert a row from a polars dataframe into a duckdb table.
+/// Insert a row from a polars dataframe into a table.
 pub fn insert_polars_df(
-    conn: &duckdb::Connection,
+    conn: &TabularConn,
     table_name: &str,
     df: &DataFrame,
 ) -> Result<DataFrame, DataFrameError> {
@@ -232,26 +230,16 @@ pub fn insert_polars_df(
         placeholders,
     );
 
-    let mut stmt = conn.prepare(&sql)?;
-
     // TODO: is there a way to bulk insert this?
     let mut result_df = DataFrame::default();
     for idx in 0..df.height() {
         let row = df.get(idx).unwrap();
-        let boxed_values: Vec<Box<dyn ToSql>> = row
+        let params: Vec<Value> = row
             .iter()
-            .map(|v| tabular::value_to_tosql(v.to_owned()))
+            .map(|v| tabular::value_to_param(v.to_owned()))
             .collect();
 
-        let params: Vec<&dyn ToSql> = boxed_values
-            .iter()
-            .map(|boxed_value| &**boxed_value as &dyn ToSql)
-            .collect();
-
-        // Convert to Vec<&RecordBatch>
-        let result_set: Vec<RecordBatch> = stmt.query_arrow(params.as_slice())?.collect();
-
-        let df = df_db::record_batches_to_polars_df(result_set)?;
+        let df = conn.query_df(&sql, &params)?;
         result_df = if df.height() == 0 || result_df.height() == 0 {
             df
         } else {
@@ -262,12 +250,12 @@ pub fn insert_polars_df(
     Ok(result_df)
 }
 
-/// Build a column-name → SQL type map for the given DuckDB table.
+/// Build a column-name → SQL type map for the given table.
 ///
 /// Used to wrap List/Struct/Embedding placeholders in `CAST(? AS <sql_type>)` so that
 /// JSON-encoded payloads bind unambiguously to typed list columns.
 pub(crate) fn column_sql_types_by_name(
-    conn: &duckdb::Connection,
+    conn: &TabularConn,
     table_name: &str,
 ) -> Result<HashMap<String, String>, DataFrameError> {
     let schema = df_db::get_schema(conn, table_name)?;

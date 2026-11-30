@@ -18,11 +18,14 @@
 //!     enforces "at most one live env per canonical path", each env carrying the database its
 //!     store opened on it) plus `open_shared_env`, the process-global entry point `LmdbStore`
 //!     opens every env through.
+//!   * [`inspect`] — reading an env whose database name is not known at compile time, for a tool
+//!     pointed at a store directory rather than a store type.
 //!   * [`store`] — the `LmdbStore` default-method lifecycle trait: an implementor supplies its
 //!     env's location and map size, its database's name, and a handles slot, and inherits an env
 //!     opened on first use plus `read`/`write`/`snapshot_to`. Its domain ops stay inherent.
 
 pub mod env_registry;
+pub mod inspect;
 pub mod lmdb_db;
 pub mod lmdb_env;
 pub mod lmdb_error;

@@ -73,6 +73,7 @@ mod tests {
     /// internals (e.g. `CURRENT`) — a never-fully-initialized or mid-init state — must
     /// still return an empty `StagedData` rather than a corruption error. Otherwise the
     /// HTTP layer surfaces 500 for a benign clean-workspace race.
+    #[cfg(feature = "rocksdb")]
     #[tokio::test]
     async fn test_status_partial_staged_db_returns_empty() -> Result<(), OxenError> {
         use crate::constants::STAGED_DIR;

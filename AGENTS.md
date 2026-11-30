@@ -27,7 +27,9 @@ The CLI and server both depend on the shared library. Implement core functionali
 - **`view/`**: response and view models for API endpoints
 - **`storage/`**: storage backends (local filesystem, S3)
 
-Metadata and version control information live in RocksDB and LMDB (through `heed`), tabular data is processed and queried with DuckDB, and Merkle trees detect changes.
+Metadata and version control information live in an embedded key-value store — RocksDB, LMDB (through `heed`), or redb, selected per repository by `key_value_backend` — tabular data is processed and queried through the `TabularConn` seam over DuckDB, and Merkle trees detect changes. **Read [docs/storage_backends.md](docs/storage_backends.md) before adding a store, adding an engine, or changing which engine holds something**: it covers which engine backs which store, which choices are configurable, and what a choice commits a repository to.
+
+Each key-value engine is a Cargo feature on `liboxen` (`rocksdb`, `lmdb`, `redb`), all three on by default and passed through by `oxen-server`, `oxen-cli`, and `oxen-py`, and so is the tabular engine (`duckdb`). A `#[cfg]` that is wrong compiles fine in the default build, so **a change touching an engine, its dependency, or anything reached only from one checks that each combination still builds** — `docs/storage_backends.md` has the commands, including the one that leaves the tabular engine out. Code that has to tell which engine wrote a store reads the marker files named in `core/db/kv/backend.rs`, never an engine, so a build recognizes a store it cannot open. No module outside `core/db/data_frames/engine.rs` names a `duckdb::` type; data-frame code speaks `TabularConn`, `Value`, `Row`, and `TabularError`.
 
 ## Common Development Commands
 

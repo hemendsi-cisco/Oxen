@@ -3,11 +3,12 @@
 
 use std::collections::HashSet;
 use std::fmt::Display;
+use std::ops::ControlFlow;
 use std::path::Path;
 
 use super::{NameTable, key, parse_uuid, warn_held_by_another};
+use crate::core::db::kv::KvEngineExt;
 use crate::error::OxenError;
-use crate::lmdb::store::LmdbStore;
 use crate::repositories::held_name_in_config;
 use crate::sync_dir;
 
@@ -22,7 +23,7 @@ const NAMED_IN_A_WARNING: usize = 10;
 impl NameTable {
     /// Whether a walk has covered every repository on this server.
     fn is_seeded(&self) -> Result<bool, OxenError> {
-        self.read(|db, txn| Ok(db.contains(txn, SEEDED_KEY)?))
+        Ok(self.store.contains(SEEDED_KEY)?)
     }
 }
 
@@ -104,15 +105,15 @@ pub fn run(sync_dir: &Path) -> Result<Seeded, OxenError> {
         );
     }
 
-    NameTable::new(sync_dir).write(|db, txn| {
+    NameTable::new(sync_dir).store.with_txn(|txn| {
         let mut recorded = 0;
         let mut disputed = 0;
         let mut claimed = HashSet::new();
         for (namespace, name, repo_uuid) in &held {
             let key = key(namespace, name);
-            match db.get(txn, &key)? {
+            match txn.get(&key)? {
                 None => {
-                    db.put(txn, &key, repo_uuid.to_string().as_bytes())?;
+                    txn.put(&key, repo_uuid.to_string().as_bytes())?;
                     recorded += 1;
                     claimed.insert(key);
                 }
@@ -131,13 +132,15 @@ pub fn run(sync_dir: &Path) -> Result<Seeded, OxenError> {
                 },
             }
         }
+        // Reads back the entries written just above, so a name this walk recorded is not then
+        // reported as one no config claims.
         let mut unclaimed = Vec::new();
-        for key in db.iter_keys(txn)? {
-            let key = key?;
+        txn.scan(&mut |key, _| {
             if key != SEEDED_KEY && !claimed.contains(key) {
                 unclaimed.push(String::from_utf8_lossy(key).into_owned());
             }
-        }
+            Ok(ControlFlow::Continue(()))
+        })?;
         if !unclaimed.is_empty() {
             log::warn!(
                 "Leaving {} of {} names in the name table taken, though no repository's config \
@@ -158,9 +161,9 @@ pub fn run(sync_dir: &Path) -> Result<Seeded, OxenError> {
         // Written in the same commit as the entries, so a walk that does not finish leaves the
         // table asking to be walked again rather than claiming to hold every name.
         if seeded.complete() {
-            db.put(txn, SEEDED_KEY, b"")?;
+            txn.put(SEEDED_KEY, b"")?;
         } else {
-            db.delete(txn, SEEDED_KEY)?;
+            txn.delete(SEEDED_KEY)?;
         }
         Ok(seeded)
     })

@@ -1,6 +1,9 @@
 use crate::config::RepositoryConfig;
 use crate::constants::SHALLOW_FLAG;
 use crate::constants::{self, DEFAULT_VNODE_SIZE};
+use crate::core::db::RepoBackends;
+use crate::core::db::kv::backend::backend_at;
+use crate::core::db::kv::{KvBackend, KvError};
 use crate::core::db::merkle_node::{MerkleNodeBackend, MerkleNodeStore, create_merkle_node_store};
 use crate::error::OxenError;
 use crate::model::merkle_tree::node::{EMerkleTreeNode, FileNode, MerkleTreeNode};
@@ -53,11 +56,50 @@ pub struct LocalRepository {
     /// Where Merkle tree nodes are read from and written to. Built from the repo path at
     /// construction and never replaced, mirroring `version_store`.
     merkle_node_store: Arc<dyn MerkleNodeStore>,
+    /// Which engine this repo's key-value metadata stores run on. Resolved from the config once
+    /// at construction, so every store this repo opens agrees on the engine.
+    kv_backend: KvBackend,
+    /// Which engine this repo's Merkle node store runs on, resolved from the config once at
+    /// construction. Kept so `save` records the repo's own engine rather than the default.
+    merkle_node_backend: MerkleNodeBackend,
     /// Who this repo is: the UUIDs it is addressed by, plus name hints. `None` for a repo whose
     /// config predates identity, and for every client-side repo — identity is recorded
     /// server-side. The config is the authoritative record; any server-level index over it is
     /// derived and rebuildable.
     pub(crate) identity: Option<RepoIdentity>,
+}
+
+/// Refuses a repository whose key-value stores were written by an engine other than `configured`.
+///
+/// Opening on the wrong engine finds no store where the metadata is, so the repository would
+/// read as one with no branches and nothing staged rather than as an error. The refs store
+/// stands in for the rest: every repository with any history has one, and they are all written
+/// on the engine the config names.
+fn refuse_backend_mismatch(path: &Path, configured: KvBackend) -> Result<(), OxenError> {
+    let refs_dir = util::fs::oxen_hidden_dir(path).join(constants::REFS_DIR);
+    // A repository with no refs store yet is one `init` or `clone` has not finished, which has no
+    // metadata to disagree about, so the engine it will be created on is the configured one.
+    let on_disk = backend_at(&refs_dir);
+    if let Some(found) = on_disk
+        && found != configured
+    {
+        return Err(OxenError::KeyValueBackendMismatch {
+            path: path.to_path_buf(),
+            configured,
+            found,
+        });
+    }
+
+    // Each engine is a Cargo feature, so a build can lack the one this repository is on. Caught
+    // here, at the one place every load passes through, rather than at the first read of a store.
+    let needed = on_disk.unwrap_or(configured);
+    if !needed.is_compiled() {
+        return Err(KvError::NotCompiled {
+            backend: needed.to_string(),
+        }
+        .into());
+    }
+    Ok(())
 }
 
 impl LocalRepository {
@@ -93,6 +135,18 @@ impl LocalRepository {
     /// store can be rebuilt.
     pub fn server_s3_opts(&self) -> Option<&S3Opts> {
         self.server_s3_opts.as_ref()
+    }
+
+    /// Which engine this repo's key-value metadata stores run on.
+    pub fn kv_backend(&self) -> KvBackend {
+        self.kv_backend
+    }
+
+    /// Which engine this repo's merkle tree nodes live on. Reached for reporting the engine,
+    /// such as to a client that is about to clone: code using the nodes goes through
+    /// `merkle_node_store()` and never has to ask which engine is under it.
+    pub fn merkle_node_backend(&self) -> MerkleNodeBackend {
+        self.merkle_node_backend
     }
 
     /// Get a reference to the version store.
@@ -173,6 +227,9 @@ impl LocalRepository {
         let repo_uuid = config.identity.as_ref().map(|identity| identity.repo_uuid);
         let version_store =
             create_version_store(&path, &storage_config, repo_uuid, server_s3_opts)?;
+        let kv_backend = config.key_value_backend.unwrap_or_default();
+        refuse_backend_mismatch(&path, kv_backend)?;
+        let merkle_node_backend = config.merkle_node_backend.unwrap_or_default();
         let merkle_node_store = create_merkle_node_store(&path, config.merkle_node_backend)?;
         Ok(LocalRepository {
             path,
@@ -190,6 +247,8 @@ impl LocalRepository {
             server_s3_opts: server_s3_opts.cloned(),
             version_store,
             merkle_node_store,
+            kv_backend,
+            merkle_node_backend,
             identity: config.identity,
         })
     }
@@ -214,7 +273,10 @@ impl LocalRepository {
         let path = std::env::current_dir()?.join(view.name);
         let storage_config = StorageConfig::default();
         let version_store = create_version_store(&path, &storage_config, None, None)?;
-        let merkle_node_store = create_merkle_node_store(&path, Some(MerkleNodeBackend::Lmdb))?;
+        let backends = RepoBackends::default();
+        let merkle_node_store = create_merkle_node_store(&path, Some(backends.merkle_node))?;
+        let kv_backend = backends.key_value;
+        let merkle_node_backend = backends.merkle_node;
         Ok(LocalRepository {
             path,
             remotes: vec![],
@@ -231,16 +293,36 @@ impl LocalRepository {
             server_s3_opts: None,
             version_store,
             merkle_node_store,
+            kv_backend,
+            merkle_node_backend,
             identity: None,
         })
     }
 
-    /// Builds the local repo a clone writes to, on the LMDB Merkle node backend.
+    /// Builds the local repository a clone writes to, on the engines `repo` reports.
+    ///
+    /// A clone runs on the same engines as the repository it came from, rather than on anything
+    /// chosen locally, so that neither end reads the repository differently from the other. A
+    /// server too old to report an engine leaves that store on this build's default.
+    ///
+    /// # Errors
+    /// [`KvError::NotCompiled`] where the reported engine is one this build was compiled
+    /// without. Each engine is a Cargo feature, so a build can lack the one the server runs on,
+    /// and saying so here beats failing later at the first read of a store.
     pub fn from_remote(repo: RemoteRepository, path: &Path) -> Result<LocalRepository, OxenError> {
+        let backends = repo.backends();
+        if !backends.key_value.is_compiled() {
+            return Err(KvError::NotCompiled {
+                backend: backends.key_value.to_string(),
+            }
+            .into());
+        }
         let path = path.to_owned();
         let storage_config = StorageConfig::default();
         let version_store = create_version_store(&path, &storage_config, None, None)?;
-        let merkle_node_store = create_merkle_node_store(&path, Some(MerkleNodeBackend::Lmdb))?;
+        let merkle_node_store = create_merkle_node_store(&path, Some(backends.merkle_node))?;
+        let kv_backend = backends.key_value;
+        let merkle_node_backend = backends.merkle_node;
         Ok(LocalRepository {
             path,
             remotes: vec![repo.remote],
@@ -257,6 +339,8 @@ impl LocalRepository {
             server_s3_opts: None,
             version_store,
             merkle_node_store,
+            kv_backend,
+            merkle_node_backend,
             identity: None,
         })
     }
@@ -340,7 +424,12 @@ impl LocalRepository {
             remote_mode: self.remote_mode,
             workspace_name: self.workspace_name.clone(),
             workspaces: self.workspaces.clone(),
-            merkle_node_backend: Some(MerkleNodeBackend::Lmdb),
+            // The repo's own engine, not the default: rewriting this to the default would make
+            // the next load refuse a repo whose nodes are on the other engine.
+            merkle_node_backend: Some(self.merkle_node_backend),
+            // The repo's own backend, not the default: rewriting this to the default would make
+            // the next load refuse a repo whose stores are on the other engine.
+            key_value_backend: Some(self.kv_backend),
             identity: self.identity.clone(),
         };
 
@@ -662,6 +751,7 @@ mod tests {
     use crate::api::requests::RepoNew;
     use crate::config::RepositoryConfig;
     use crate::constants::DEFAULT_REMOTE_NAME;
+    use crate::core::db::kv::KvBackend;
     use crate::core::db::merkle_node::MerkleNodeBackend;
     use crate::error::OxenError;
     use crate::model::{LocalRepository, Remote, RemoteRepository, RepoIdentity};
@@ -849,6 +939,59 @@ mod tests {
         Ok(())
     }
 
+    /// A repo whose stores are on one engine but whose config names another is refused on load,
+    /// rather than opening on the configured engine and reading as a repo with no branches. A
+    /// save then round-trips the repo's own backend, so saving does not rewrite the config into
+    /// the state this guard refuses.
+    #[test]
+    fn test_a_repo_on_another_backend_is_refused_and_save_keeps_its_own() -> Result<(), OxenError> {
+        use crate::constants::REFS_DIR;
+        use crate::core::db::kv::backend::backend_at;
+        use crate::core::db::kv::create_kv_store;
+        use crate::util::fs::{config_filepath, create_dir_all, oxen_hidden_dir};
+        use bytesize::ByteSize;
+
+        struct RefsLikeLmdb;
+
+        impl crate::core::db::kv::LmdbConfig for RefsLikeLmdb {
+            const MAP_SIZE: ByteSize = ByteSize::mib(16);
+            const DB_NAME: &'static str = "refs";
+        }
+
+        let temp_dir = TempDir::new()?;
+        create_dir_all(oxen_hidden_dir(temp_dir.path()))?;
+        RepositoryConfig {
+            key_value_backend: Some(KvBackend::Lmdb),
+            ..Default::default()
+        }
+        .save(config_filepath(temp_dir.path()))?;
+
+        // No refs store yet, so there is nothing for the config to disagree with.
+        let repo = LocalRepository::from_dir(temp_dir.path())?;
+        assert_eq!(repo.kv_backend(), KvBackend::Lmdb);
+
+        // Write the refs store on the engine the config names, which must still load.
+        let refs_dir = oxen_hidden_dir(temp_dir.path()).join(REFS_DIR);
+        create_kv_store::<RefsLikeLmdb>(&refs_dir, KvBackend::Lmdb).put(b"main", b"abc123")?;
+        assert_eq!(backend_at(&refs_dir), Some(KvBackend::Lmdb));
+        LocalRepository::from_dir(temp_dir.path())?.save()?;
+        assert_eq!(
+            LocalRepository::from_dir(temp_dir.path())?.kv_backend(),
+            KvBackend::Lmdb,
+            "save must persist the repo's own backend, not the default"
+        );
+
+        // Now point the config at the other engine, which is the misconfiguration to catch.
+        let mut config = RepositoryConfig::from_file(config_filepath(temp_dir.path()))?;
+        config.key_value_backend = Some(KvBackend::Rocksdb);
+        config.save(config_filepath(temp_dir.path()))?;
+        assert!(matches!(
+            LocalRepository::from_dir(temp_dir.path()),
+            Err(OxenError::KeyValueBackendMismatch { .. })
+        ));
+        Ok(())
+    }
+
     /// A repo whose config records the filesystem backend is refused on load.
     #[test]
     fn test_filesystem_backed_repo_is_refused() -> Result<(), OxenError> {
@@ -1003,6 +1146,8 @@ mod tests {
             min_version: None,
             is_empty: true,
             storage_kind: StorageKind::Local,
+            key_value_backend: None,
+            merkle_node_backend: None,
         }
     }
 

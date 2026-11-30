@@ -1,10 +1,10 @@
-use rocksdb::{DB, WriteBatch};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use crate::constants::STAGED_DIR;
-use crate::core::db::{self};
+use crate::core::db::kv::KvEngineExt;
+use crate::core::staged::staged_db_manager::staged_store;
 use crate::error::{OxenError, PathBufError};
 use crate::model::merkle_tree::node::{EMerkleTreeNode, FileNode, MerkleTreeNode};
 use crate::model::{Commit, LocalRepository, MerkleHash, PartialNode};
@@ -79,90 +79,62 @@ pub async fn restore(repo: &LocalRepository, opts: RestoreOpts) -> Result<(), Ox
 
 fn restore_staged(repo: &LocalRepository, opts: RestoreOpts) -> Result<(), OxenError> {
     log::debug!("restore::restore_staged: start");
-    let db_path = util::fs::oxen_hidden_dir(&repo.path).join(STAGED_DIR);
+    let staged_db = staged_store(&repo.path, repo.kv_backend());
+    if !staged_db.exists() {
+        log::debug!("restore::restore_staged: no staged database found");
+        log::debug!("restore::restore_staged: end");
+        return Ok(());
+    }
     let repo_path = repo.path.clone();
-    if let Some(db) = open_staged_db(&db_path)? {
-        for path in &opts.paths {
-            let path = util::fs::path_relative_to_dir(path, &repo_path)?;
-            let mut batch = WriteBatch::default();
-
-            // Remove specific staged entry or entries under a directory
+    for path in &opts.paths {
+        let path = util::fs::path_relative_to_dir(path, &repo_path)?;
+        // One transaction per path, so a reader sees the entry and the directories above it go
+        // together. The parent walk below reads the removals this body has already made.
+        staged_db.with_txn(|txn| {
+            // Remove specific staged entry or entries under a directory. If the prefix is a file,
+            // its own key carries the prefix too.
             let prefix = path.to_string_lossy().into_owned();
-            for result in db.iterator(rocksdb::IteratorMode::From(
-                prefix.as_bytes(),
-                rocksdb::Direction::Forward,
-            )) {
-                match result {
-                    Ok((key, _)) => {
-                        let key_str = String::from_utf8_lossy(&key);
-                        // if prefix is a file, it will also return true on starts_with
-                        if key_str.starts_with(&prefix) {
-                            batch.delete(&key);
-                            log::debug!(
-                                "restore::restore_staged: prepared to remove staged entry for path {key_str:?}"
-                            );
-                        } else {
-                            break; // Stop when we've passed all entries with the given prefix
-                        }
-                    }
-                    Err(e) => return Err(OxenError::basic_str(&e)),
-                }
+            let mut staged = Vec::new();
+            txn.prefix_scan(prefix.as_bytes(), &mut |key, _| {
+                staged.push(key.to_vec());
+                Ok(ControlFlow::Continue(()))
+            })?;
+            // The scan borrows the transaction, so the removals follow it.
+            for key in staged {
+                log::debug!(
+                    "restore::restore_staged: removing staged entry for path {:?}",
+                    String::from_utf8_lossy(&key)
+                );
+                txn.delete(&key)?;
             }
-
-            db.write(batch)?;
-            let mut parent_batch = WriteBatch::default();
 
             let mut parent_path = PathBuf::from(&prefix);
             while let Some(parent) = parent_path.parent() {
                 let parent_str = parent.to_string_lossy().into_owned();
                 let mut has_children = false;
-
-                for result in db.iterator(rocksdb::IteratorMode::From(
-                    parent_str.as_bytes(),
-                    rocksdb::Direction::Forward,
-                )) {
-                    match result {
-                        Ok((key, _)) => {
-                            let key_str = String::from_utf8_lossy(&key);
-                            if key_str.starts_with(&parent_str) && key_str != parent_str {
-                                has_children = true;
-                                break;
-                            }
-                        }
-                        Err(_) => break,
+                txn.prefix_scan(parent_str.as_bytes(), &mut |key, _| {
+                    if key != parent_str.as_bytes() {
+                        has_children = true;
+                        return Ok(ControlFlow::Break(()));
                     }
-                }
-
-                if !has_children {
-                    parent_batch.delete(parent_str.as_bytes());
-                    log::debug!(
-                        "restore::restore_staged: removed parent directory with no children: {parent_str:?}"
-                    );
-                } else {
+                    Ok(ControlFlow::Continue(()))
+                })?;
+                if has_children {
                     break;
                 }
-
+                txn.delete(parent_str.as_bytes())?;
+                log::debug!(
+                    "restore::restore_staged: removed parent directory with no children: {parent_str:?}"
+                );
                 parent_path = parent.to_path_buf();
             }
-            db.write(parent_batch)?;
-            log::debug!("restore::restore_staged: changes committed to the database");
-        }
-    } else {
-        log::debug!("restore::restore_staged: no staged database found");
+            Ok::<_, OxenError>(())
+        })?;
+        log::debug!("restore::restore_staged: changes committed to the database");
     }
 
     log::debug!("restore::restore_staged: end");
     Ok(())
-}
-
-fn open_staged_db(db_path: &Path) -> Result<Option<DB>, OxenError> {
-    if db_path.join("CURRENT").exists() {
-        let opts = db::key_val::opts::default();
-        let db = DB::open(&opts, dunce::simplified(db_path))?;
-        Ok(Some(db))
-    } else {
-        Ok(None)
-    }
 }
 
 /// Restore every file in `dir` (recursive). Returns the list of files that failed to

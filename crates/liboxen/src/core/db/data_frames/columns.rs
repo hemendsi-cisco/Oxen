@@ -1,8 +1,8 @@
-use duckdb::arrow::array::RecordBatch;
 use polars::frame::DataFrame;
 
 use crate::constants::TABLE_NAME;
 use crate::core::db::data_frames::DataFrameError;
+use crate::core::db::data_frames::engine::TabularConn;
 use crate::core::db::data_frames::workspace_df_db::schema_without_oxen_cols;
 use crate::model::Schema;
 use crate::model::data_frame::schema::DataType;
@@ -10,10 +10,7 @@ use crate::view::data_frames::columns::{ColumnToDelete, ColumnToUpdate, NewColum
 
 use super::df_db;
 
-pub fn add_column(
-    conn: &duckdb::Connection,
-    new_column: &NewColumn,
-) -> Result<DataFrame, DataFrameError> {
+pub fn add_column(conn: &TabularConn, new_column: &NewColumn) -> Result<DataFrame, DataFrameError> {
     let table_schema = schema_without_oxen_cols(conn, TABLE_NAME)?;
 
     if table_schema.has_column(&new_column.name) {
@@ -27,7 +24,7 @@ pub fn add_column(
 }
 
 pub fn delete_column(
-    conn: &duckdb::Connection,
+    conn: &TabularConn,
     column_to_delete: &ColumnToDelete,
 ) -> Result<DataFrame, DataFrameError> {
     let table_schema = schema_without_oxen_cols(conn, TABLE_NAME)?;
@@ -43,7 +40,7 @@ pub fn delete_column(
 }
 
 pub fn update_column(
-    conn: &duckdb::Connection,
+    conn: &TabularConn,
     column_to_update: &ColumnToUpdate,
     table_schema: &Schema,
 ) -> Result<DataFrame, DataFrameError> {
@@ -58,7 +55,7 @@ pub fn update_column(
 }
 
 pub fn polar_insert_column(
-    conn: &duckdb::Connection,
+    conn: &TabularConn,
     table_name: &str,
     new_column: &NewColumn,
 ) -> Result<DataFrame, DataFrameError> {
@@ -69,16 +66,13 @@ pub fn polar_insert_column(
         df_db::quote_ident(&new_column.name),
         data_type
     );
-    conn.execute(&sql, [])?;
+    conn.execute(&sql, &[])?;
 
-    let sql_query = format!("SELECT * FROM {table_name}");
-    let result_set: Vec<RecordBatch> = conn.prepare(&sql_query)?.query_arrow([])?.collect();
-
-    df_db::record_batches_to_polars_df(result_set)
+    Ok(conn.query_df(&format!("SELECT * FROM {table_name}"), &[])?)
 }
 
 pub fn polar_delete_column(
-    conn: &duckdb::Connection,
+    conn: &TabularConn,
     table_name: &str,
     column_to_delete: &ColumnToDelete,
 ) -> Result<DataFrame, DataFrameError> {
@@ -88,16 +82,13 @@ pub fn polar_delete_column(
         table_name,
         df_db::quote_ident(&column_to_delete.name)
     );
-    conn.execute(&sql, [])?;
+    conn.execute(&sql, &[])?;
 
-    let sql_query = format!("SELECT * FROM {table_name}");
-    let result_set: Vec<RecordBatch> = conn.prepare(&sql_query)?.query_arrow([])?.collect();
-
-    df_db::record_batches_to_polars_df(result_set)
+    Ok(conn.query_df(&format!("SELECT * FROM {table_name}"), &[])?)
 }
 
 pub fn polar_update_column(
-    conn: &duckdb::Connection,
+    conn: &TabularConn,
     table_name: &str,
     column_to_update: &ColumnToUpdate,
 ) -> Result<DataFrame, DataFrameError> {
@@ -129,11 +120,8 @@ pub fn polar_update_column(
     };
 
     for sql in sql_commands {
-        conn.execute(&sql, [])?;
+        conn.execute(&sql, &[])?;
     }
 
-    let sql_query = format!("SELECT * FROM {table_name}");
-    let result_set: Vec<RecordBatch> = conn.prepare(&sql_query)?.query_arrow([])?.collect();
-
-    df_db::record_batches_to_polars_df(result_set)
+    Ok(conn.query_df(&format!("SELECT * FROM {table_name}"), &[])?)
 }

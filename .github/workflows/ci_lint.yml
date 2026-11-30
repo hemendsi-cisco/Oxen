@@ -88,6 +88,31 @@ jobs:
             exit 1
           fi
 
+      # Each storage engine is a Cargo feature, and a `#[cfg]` that is wrong compiles fine in the
+      # default build the hooks above lint. These three leave each engine out at least once,
+      # which is what it takes to reach every gate. See docs/storage_backends.md.
+      - name: Clippy each storage-engine feature combination
+        if: steps.changes.outputs.code == 'true'
+        run: |
+          cd ${{ github.workspace }}
+          for engines in redb lmdb rocksdb,lmdb; do
+            features="liboxen/duckdb,duckdb/bundled,liboxen/${engines//,/,liboxen/}"
+            echo "::group::$engines"
+            cargo clippy --workspace --exclude oxen-py --no-default-features \
+              --features "$features" --all-targets --no-deps -- -D warnings
+            echo "::endgroup::"
+          done
+
+      # The tabular engine is a Cargo feature too, and it is the only one every build above has
+      # on, so nothing else reaches the code that stands in for it. See docs/storage_backends.md.
+      - name: Clippy without the tabular engine
+        if: steps.changes.outputs.code == 'true'
+        run: |
+          cd ${{ github.workspace }}
+          cargo clippy --workspace --exclude oxen-py --no-default-features \
+            --features liboxen/redb,oxen-server/redb,oxen-cli/redb \
+            --all-targets --no-deps -- -D warnings
+
       # A change to Markdown alone needs only the one hook that checks it.
       - name: Check trailing whitespace
         if: steps.changes.outputs.code != 'true' && github.event_name == 'pull_request'

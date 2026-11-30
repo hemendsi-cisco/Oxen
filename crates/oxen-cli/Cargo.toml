@@ -27,7 +27,16 @@ name = "oxen"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["liboxen/default"]
+
+# Pass liboxen's storage-engine features through, so a build can carry one engine.
+rocksdb = ["liboxen/rocksdb"]
+lmdb = ["liboxen/lmdb"]
+redb = ["liboxen/redb"]
+
+# Pass liboxen's tabular engine through, so a build without it refuses data-frame work rather
+# than carrying the engine.
+duckdb = ["liboxen/duckdb"]
 metrics = ["liboxen/metrics"]
 otel = ["liboxen/otel"]
 production = ["metrics", "otel", "default"]
@@ -41,7 +50,7 @@ clap = { workspace = true }
 colored = { workspace = true }
 dialoguer = { workspace = true }
 glob = { workspace = true }
-liboxen = { workspace = true }
+liboxen = { workspace = true, default-features = false }
 log = { workspace = true }
 minus = { workspace = true }
 serde_json = { workspace = true }
@@ -55,7 +64,7 @@ url = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
-liboxen = { workspace = true, features = ["test-utils"] }
+liboxen = { workspace = true, default-features = false, features = ["test-utils"] }
 
 [lints]
 workspace = true

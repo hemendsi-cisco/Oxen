@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use uuid::Uuid;
 
+pub mod server_lock;
+
 use crate::constants::OXEN_HIDDEN_DIR;
 use crate::error::OxenError;
 use crate::util::fs::{AtomicFile, create_dir_all};
@@ -22,7 +24,7 @@ const REPOS_DIR_MARKER: &str = "placement-v2";
 /// Entries at the top of the sync dir holding the server's own state rather than a namespace's
 /// repositories. A directory named for one of these is not reported as a namespace, so a namespace
 /// could not be seen under that name either.
-const SERVER_OWNED_DIRS: &[&str] = &[NAME_TABLE_DIR, REPOS_DIR];
+const SERVER_OWNED_DIRS: &[&str] = &[NAME_TABLE_DIR, REPOS_DIR, server_lock::SERVER_LOCK_FILE];
 
 /// Whether the entry named `name` at the top of the sync dir is a namespace rather than the
 /// server's own state.

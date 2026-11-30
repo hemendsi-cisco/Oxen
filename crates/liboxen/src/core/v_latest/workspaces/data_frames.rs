@@ -1,5 +1,3 @@
-use duckdb::Connection;
-
 use crate::constants::{
     EVAL_DURATION_COL, EVAL_ERROR_COL, EVAL_STATUS_COL, EXCLUDE_OXEN_COLS, OXEN_ID_COL,
     OXEN_ROW_ID_COL, TABLE_NAME,
@@ -7,6 +5,7 @@ use crate::constants::{
 use crate::core::db::data_frames::DataFrameError;
 use crate::core::db::data_frames::df_db;
 use crate::core::db::data_frames::df_db::{with_db_closed, with_df_db_manager};
+use crate::core::db::data_frames::engine::{TabularConn, TabularError};
 use crate::core::db::data_frames::workspace_df_db::schema_without_oxen_cols;
 use crate::core::staged::get_staged_db_manager;
 use crate::core::staged::staged_db_manager::StagedDBManager;
@@ -470,7 +469,7 @@ pub async fn reindex_preserving_rows(workspace: &Workspace, path: &Path) -> Resu
                     df_db::quote_ident(TABLE_NAME)
                 );
                 let copy = wrap_sql_for_export(&select, &recover_path);
-                conn.execute(&copy, [])?;
+                conn.execute(&copy, &[])?;
 
                 // Rebuild inside a transaction: drop the stale table, then index
                 // the exported rows in the current format. On failure roll back
@@ -855,7 +854,7 @@ const EXPORT_SLICE_BYTES: u64 = 64 * 1024 * 1024;
 /// `slice_bytes` when given. A concurrent reader never sees a partial file, and a failure leaves
 /// the previous file in place with no scratch files beside it.
 fn publish_export(
-    conn: &Connection,
+    conn: &TabularConn,
     working_path: &Path,
     slice_bytes: Option<u64>,
 ) -> Result<(), OxenError> {
@@ -894,12 +893,12 @@ fn publish_export(
 /// Export the staged rows that `row_filter` selects to `path` in row order, with a CSV or TSV
 /// header row when `header` is true.
 fn export_rows(
-    conn: &Connection,
+    conn: &TabularConn,
     projection: &str,
     row_filter: &str,
     path: &Path,
     header: bool,
-) -> Result<(), duckdb::Error> {
+) -> Result<(), TabularError> {
     // Ordered so the committed file keeps the stable row order.
     // DuckDB UPDATEs physically relocate rows, so an unordered COPY
     // would reshuffle the file after any edit.
@@ -907,30 +906,33 @@ fn export_rows(
         format!("SELECT {projection} FROM '{TABLE_NAME}'{row_filter} ORDER BY {OXEN_ROW_ID_COL}");
     let query = wrap_sql_for_export_with_header(&sql, path, header);
     log::debug!("extracting file node to working dir query: {query:?}");
-    conn.execute(&query, [])?;
+    conn.execute(&query, &[])?;
     Ok(())
 }
 
 /// The `WHERE` clauses that split the staged table into ranges of row ids of about `slice_bytes`
 /// each, in row order. Together they select every row, including any without a row id.
-fn row_id_filters(conn: &Connection, slice_bytes: u64) -> Result<Vec<String>, duckdb::Error> {
+fn row_id_filters(conn: &TabularConn, slice_bytes: u64) -> Result<Vec<String>, TabularError> {
     // Materialized so the running sum sorts only row ids and sizes, never the rows themselves.
     // The row is spelled out column by column because a bare table name means a column when one
     // shares its name.
-    let starts: Vec<i64> = {
-        let mut stmt = conn.prepare(&format!(
-            "WITH row_bytes AS MATERIALIZED ( \
-                 SELECT {OXEN_ROW_ID_COL}, strlen(CAST(row(*COLUMNS(*)) AS VARCHAR)) AS bytes \
-                 FROM {TABLE_NAME}) \
-             SELECT min({OXEN_ROW_ID_COL}) AS slice_start FROM ( \
-                 SELECT {OXEN_ROW_ID_COL}, \
-                 sum(bytes) OVER (ORDER BY {OXEN_ROW_ID_COL}) // {slice_bytes} AS slice \
-                 FROM row_bytes) \
-             GROUP BY slice HAVING min({OXEN_ROW_ID_COL}) IS NOT NULL ORDER BY slice_start"
-        ))?;
-        stmt.query_map([], |row| row.get(0))?
-            .collect::<Result<_, _>>()?
-    };
+    let starts: Vec<i64> = conn
+        .query_rows(
+            &format!(
+                "WITH row_bytes AS MATERIALIZED ( \
+                     SELECT {OXEN_ROW_ID_COL}, strlen(CAST(row(*COLUMNS(*)) AS VARCHAR)) AS bytes \
+                     FROM {TABLE_NAME}) \
+                 SELECT min({OXEN_ROW_ID_COL}) AS slice_start FROM ( \
+                     SELECT {OXEN_ROW_ID_COL}, \
+                     sum(bytes) OVER (ORDER BY {OXEN_ROW_ID_COL}) // {slice_bytes} AS slice \
+                     FROM row_bytes) \
+                 GROUP BY slice HAVING min({OXEN_ROW_ID_COL}) IS NOT NULL ORDER BY slice_start"
+            ),
+            &[],
+        )?
+        .iter()
+        .map(|row| row.i64(0))
+        .collect::<Result<_, _>>()?;
     // The first slice has no lower bound, since it starts at the smallest row id.
     let [_, bounds @ ..] = starts.as_slice() else {
         return Ok(vec![String::new()]);
@@ -1029,7 +1031,7 @@ fn wrap_sql_for_export_with_header(sql: &str, path: &Path, header: bool) -> Stri
 ///
 /// Columns are emitted in `ordinal_position` order so the exported schema matches
 /// the table.
-fn build_export_projection(conn: &Connection, table_name: &str) -> Result<String, duckdb::Error> {
+fn build_export_projection(conn: &TabularConn, table_name: &str) -> Result<String, TabularError> {
     build_export_projection_excluding(conn, table_name, &EXCLUDE_OXEN_COLS)
 }
 
@@ -1040,23 +1042,20 @@ fn build_export_projection(conn: &Connection, table_name: &str) -> Result<String
 /// (`_oxen_diff_status`, `_oxen_diff_hash`) don't leak into the export as user
 /// data.
 fn build_export_projection_excluding(
-    conn: &Connection,
+    conn: &TabularConn,
     table_name: &str,
     exclude: &[&str],
-) -> Result<String, duckdb::Error> {
+) -> Result<String, TabularError> {
     let cols_query = format!(
         "SELECT column_name, data_type FROM information_schema.columns \
          WHERE table_name = '{table_name}' ORDER BY ordinal_position"
     );
 
-    let cols: Vec<(String, String)> = {
-        let mut stmt = conn.prepare(&cols_query)?;
-        stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?
-        .filter_map(Result::ok)
-        .collect()
-    };
+    let cols: Vec<(String, String)> = conn
+        .query_rows(&cols_query, &[])?
+        .iter()
+        .map(|row| Ok((row.text(0)?, row.text(1)?)))
+        .collect::<Result<_, TabularError>>()?;
 
     let projection: Vec<String> = cols
         .into_iter()
@@ -1086,8 +1085,21 @@ fn json_tolerant_export_expr(name: &str) -> String {
     )
 }
 
+#[cfg(feature = "duckdb")]
 #[cfg(test)]
 mod tests {
+    /// The number of rows `read_json` finds in the file at `path`.
+    fn json_row_count(conn: &TabularConn, path: &Path) -> Result<i64, OxenError> {
+        let sql = format!(
+            "SELECT count(*) FROM read_json('{}')",
+            path.to_string_lossy()
+        );
+        match conn.query_one(&sql, &[]).map_err(DataFrameError::from)? {
+            Some(row) => Ok(row.i64(0).map_err(DataFrameError::from)?),
+            None => Err(DataFrameError::NoRowsFound.into()),
+        }
+    }
+
     use super::*;
     use crate::core::db::data_frames::df_db;
     use crate::test;
@@ -1115,7 +1127,7 @@ mod tests {
                     oxen_id = crate::constants::OXEN_ID_COL,
                     eval_status = crate::constants::EVAL_STATUS_COL,
                 ),
-                [],
+                &[],
             )?;
 
             let projection = build_export_projection(&conn, TABLE_NAME)?;
@@ -1157,10 +1169,10 @@ mod tests {
             // 'Insufficient credits' mimics a legacy value: a plain string
             // stored in a JSON-typed column; '{"a":1}' is genuinely valid
             // JSON; NULL takes the IS NULL guard.
-            conn.execute("CREATE TABLE t (v VARCHAR, ord INTEGER)", [])?;
+            conn.execute("CREATE TABLE t (v VARCHAR, ord INTEGER)", &[])?;
             conn.execute(
                 "INSERT INTO t VALUES ('Insufficient credits', 1), ('{\"a\":1}', 2), (NULL, 3)",
-                [],
+                &[],
             )?;
 
             let expr = json_tolerant_export_expr("v");
@@ -1169,7 +1181,7 @@ mod tests {
 
             // Must NOT raise "Malformed JSON" the way a bare `SELECT v` would on
             // a corrupt JSON column.
-            conn.execute(&query, [])?;
+            conn.execute(&query, &[])?;
 
             // Bad value is emitted as a valid JSON string, not raw text.
             let content = std::fs::read_to_string(&out)?;
@@ -1183,14 +1195,7 @@ mod tests {
             );
 
             // Output round-trips: read_json re-parses it without error.
-            let count: i64 = conn.query_row(
-                &format!(
-                    "SELECT count(*) FROM read_json('{}')",
-                    out.to_string_lossy()
-                ),
-                [],
-                |row| row.get(0),
-            )?;
+            let count = json_row_count(&conn, &out)?;
             assert_eq!(count, 3);
             Ok(())
         })
@@ -1208,13 +1213,13 @@ mod tests {
             let conn = df_db::get_connection(&dir.join("db"))?;
             conn.execute(
                 &format!("CREATE TABLE {TABLE_NAME} (name VARCHAR, tags JSON[])"),
-                [],
+                &[],
             )?;
             conn.execute(
                 &format!(
                     "INSERT INTO {TABLE_NAME} VALUES ('a', ['{{\"k\":1}}', '[2,3]']), ('b', NULL)"
                 ),
-                [],
+                &[],
             )?;
 
             let projection = build_export_projection(&conn, TABLE_NAME)?;
@@ -1229,7 +1234,7 @@ mod tests {
                 &out,
             );
             // Must type-unify (JSON[] THEN vs scalar JSON ELSE) and execute.
-            conn.execute(&query, [])?;
+            conn.execute(&query, &[])?;
 
             // The valid array round-trips as a JSON array, not a stringified blob.
             let content = std::fs::read_to_string(&out)?;
@@ -1238,14 +1243,7 @@ mod tests {
                 "expected the JSON[] value to round-trip as an array, got:\n{content}"
             );
 
-            let count: i64 = conn.query_row(
-                &format!(
-                    "SELECT count(*) FROM read_json('{}')",
-                    out.to_string_lossy()
-                ),
-                [],
-                |row| row.get(0),
-            )?;
+            let count = json_row_count(&conn, &out)?;
             assert_eq!(count, 2);
             Ok(())
         })

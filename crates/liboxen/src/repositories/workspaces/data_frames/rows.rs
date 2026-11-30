@@ -70,7 +70,7 @@ pub fn get_by_id(
             df_db::select_raw_with_params(
                 conn,
                 &format!("SELECT * FROM {TABLE_NAME} WHERE \"{OXEN_ID_COL}\" = ?"),
-                [row_id],
+                &[row_id.into()],
             )
         })
     })?;

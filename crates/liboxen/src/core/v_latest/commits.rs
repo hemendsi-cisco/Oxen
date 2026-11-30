@@ -1,22 +1,22 @@
+use crate::core::db::kv::KvBackend;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::str;
-use std::sync::{Arc, LazyLock};
 
+use bytevec::{ByteDecodable, ByteEncodable};
 use glob::Pattern;
-use rocksdb::DB;
 use time::OffsetDateTime;
 
 use crate::config::UserConfig;
 use crate::constants::COMMIT_COUNT_DIR;
-use crate::core::db;
-use crate::core::db::key_val::{opts, str_val_db};
+use std::sync::Arc;
+
+use bytesize::ByteSize;
+
+use crate::core::db::dir_hashes::dir_hashes_store::DirHashes;
+use crate::core::db::kv::{KvEngine, LmdbConfig, backend, create_kv_store};
 use crate::core::db::merkle_node::MerkleNodeDB;
-use crate::core::db::weak_cache::WeakDbCache;
 use crate::core::refs::with_ref_manager;
-use crate::core::v_latest::index::CommitMerkleTree;
 use crate::error::OxenError;
 use crate::model::merkle_tree::node::commit_node::CommitNodeOpts;
 use crate::model::merkle_tree::node::dir_node::DirNodeOpts;
@@ -43,7 +43,7 @@ struct CommitTraversalConfig<'a> {
     /// Maximum number of commits to collect (for pagination)
     limit: usize,
     /// Optional cache database for count lookups
-    cache_db: Option<&'a DB>,
+    cache_db: Option<&'a dyn KvEngine>,
     /// Known total count for early exit optimization
     known_total_count: Option<usize>,
 }
@@ -372,12 +372,8 @@ pub fn create_initial_commit(
     commit_db.add_child(&dir_node)?;
     commit_db.close()?;
 
-    // Initialize the dir_hash_db with the root directory hash
-    let commit_id_string = commit_id.to_string();
-    let dir_hash_db_path =
-        CommitMerkleTree::dir_hash_db_path_from_commit_id(repo, &commit_id_string);
-    let dir_hash_db: DB = DB::open(&opts::default(), dunce::simplified(&dir_hash_db_path))?;
-    str_val_db::put(&dir_hash_db, "", &dir_node.hash().to_string())?;
+    // Initialize the dir hashes with the root directory hash
+    DirHashes::open(repo, &commit_id.to_string()).put(Path::new(""), *dir_node.hash())?;
 
     // Create the branch pointing to this commit
     with_ref_manager(repo, |manager| {
@@ -756,40 +752,53 @@ fn list_recursive_with_depth(
     Ok(())
 }
 
-// How many repositories keep their commit count cache open after their last caller drops it.
-const WARM_COMMIT_COUNT_DBS: NonZeroUsize = NonZeroUsize::new(64).unwrap();
-
-// Registry of open commit count DB handles, keyed by DB path. Concurrent callers share one handle,
-// which RocksDB requires, since it takes an exclusive lock per path.
-static COMMIT_COUNT_DBS: LazyLock<WeakDbCache<DB>> =
-    LazyLock::new(|| WeakDbCache::new(WARM_COMMIT_COUNT_DBS));
-
 /// Drops the commit count cache handles under `repository_path`, warm ones included. A handle a
 /// caller still holds stays open and closes on its last drop.
 ///
 /// Call this after moving or removing the directory as well as before, since a handle opened while
 /// the move or removal ran keeps the old files open.
 pub fn remove_commit_count_db_from_cache_with_children(repository_path: &Path) {
-    COMMIT_COUNT_DBS.forget_prefix(repository_path);
+    backend::forget_prefix(repository_path);
 }
 
-/// Return the shared commit-count cache DB for `repo`, opening it when no live handle exists. A
-/// cache hit does no filesystem work.
-fn open_commit_count_db(repo: &LocalRepository) -> Result<Arc<DB>, OxenError> {
-    let db_path = util::fs::oxen_hidden_dir(&repo.path).join(COMMIT_COUNT_DIR);
-    COMMIT_COUNT_DBS.get_or_open(&db_path, || {
-        util::fs::create_dir_all(&db_path)?;
-        db::open_with_lock_retry(|| DB::open(&opts::default(), dunce::simplified(&db_path)))
-            .map_err(OxenError::from)
-    })
+/// What LMDB fixes when it opens the commit-count cache. One entry per commit it has counted,
+/// so the map is sized for an index over history rather than for bulk data.
+struct CommitCountLmdb;
+
+impl LmdbConfig for CommitCountLmdb {
+    const MAP_SIZE: ByteSize = ByteSize::gib(1);
+    const DB_NAME: &'static str = "commit_counts";
 }
 
-fn get_cached_count(db: &DB, commit_id: &str) -> Result<Option<usize>, OxenError> {
-    str_val_db::get(db, commit_id)
+/// The commit-count cache for `repo`. Opens nothing until the first read or write.
+fn commit_count_cache(repo: &LocalRepository) -> Arc<dyn KvEngine> {
+    commit_count_store(&commit_count_dir(&repo.path), repo.kv_backend())
 }
 
-fn cache_count(db: &DB, commit_id: &str, count: usize) -> Result<(), OxenError> {
-    str_val_db::put(db, commit_id, &count)
+/// The directory holding the commit-count cache of the repository rooted at `repo_path`.
+pub(crate) fn commit_count_dir(repo_path: &Path) -> PathBuf {
+    util::fs::oxen_hidden_dir(repo_path).join(COMMIT_COUNT_DIR)
+}
+
+/// The commit-count cache at `dir` on `backend`, for a migration naming both.
+pub(crate) fn commit_count_store(dir: &Path, backend: KvBackend) -> Arc<dyn KvEngine> {
+    create_kv_store::<CommitCountLmdb>(dir, backend)
+}
+
+fn get_cached_count(cache: &dyn KvEngine, commit_id: &str) -> Result<Option<usize>, OxenError> {
+    let Some(value) = cache.get(commit_id.as_bytes())? else {
+        return Ok(None);
+    };
+    usize::decode::<u8>(&value)
+        .map(Some)
+        .map_err(|_| OxenError::could_not_decode_value_for_key_error(commit_id))
+}
+
+fn cache_count(cache: &dyn KvEngine, commit_id: &str, count: usize) -> Result<(), OxenError> {
+    let encoded = count
+        .encode::<u8>()
+        .map_err(|err| OxenError::basic_str(format!("Could not encode commit count: {err}")))?;
+    Ok(cache.put(commit_id.as_bytes(), &encoded)?)
 }
 
 pub fn count_from(
@@ -801,9 +810,9 @@ pub fn count_from(
     let commit = repositories::revisions::get(repo, revision)?
         .ok_or_else(|| OxenError::RevisionNotFound(revision.into()))?;
 
-    let db = open_commit_count_db(repo)?;
+    let cache = commit_count_cache(repo);
 
-    if let Some(cached_count) = get_cached_count(&db, &commit.id)? {
+    if let Some(cached_count) = get_cached_count(cache.as_ref(), &commit.id)? {
         return Ok((cached_count, true));
     }
 
@@ -814,12 +823,12 @@ pub fn count_from(
         visited: &mut HashSet::new(),
         skip: 0,
         limit: usize::MAX,
-        cache_db: Some(&db),
+        cache_db: Some(cache.as_ref()),
         known_total_count: None,
     };
     let count = traverse_commits(config, None)?;
 
-    cache_count(&db, &commit.id, count)?;
+    cache_count(cache.as_ref(), &commit.id, count)?;
 
     Ok((count, false))
 }
@@ -1144,7 +1153,6 @@ pub fn list_by_path_from_paginated(
 
 #[cfg(test)]
 mod tests {
-    use std::thread::sleep;
 
     use super::*;
     use crate::repositories;
@@ -1251,77 +1259,16 @@ mod tests {
         .await
     }
 
+    /// The cache round-trips a count, so a cached read is served without a traversal. Handle
+    /// sharing and LOCK-collision retry are the engine's, and are tested in `kv::rocks_engine`.
     #[tokio::test]
-    async fn test_open_commit_count_db_shares_one_handle() -> Result<(), OxenError> {
-        // RocksDB holds an exclusive lock per DB path, so a second open taken while the first is
-        // still live fails outright. Overlapping callers have to be handed the same handle.
+    async fn test_commit_count_cache_round_trips() -> Result<(), OxenError> {
         test::run_one_commit_local_repo_test_async(|repo| async move {
-            let first = open_commit_count_db(&repo)?;
-            let second = open_commit_count_db(&repo)?;
+            let cache = commit_count_cache(&repo);
+            assert_eq!(get_cached_count(cache.as_ref(), "abc123")?, None);
 
-            assert!(
-                Arc::ptr_eq(&first, &second),
-                "overlapping callers should share one commit_count handle"
-            );
-
-            let handle = Arc::downgrade(&first);
-            drop(first);
-            drop(second);
-            assert!(
-                handle.upgrade().is_some(),
-                "the handle stays open after its last caller drops it"
-            );
-            remove_commit_count_db_from_cache_with_children(&repo.path);
-            assert!(
-                handle.upgrade().is_none(),
-                "evicting the repository closes its warm handle"
-            );
-
-            Ok(())
-        })
-        .await
-    }
-
-    /// A LOCK collision is waited out rather than surfaced: the open retries while another
-    /// handle holds the path LOCK, and goes through once that handle is released.
-    #[tokio::test]
-    async fn test_open_commit_count_db_retries_lock_collision() -> Result<(), OxenError> {
-        test::run_one_commit_local_repo_test_async(|repo| async move {
-            let db_path = util::fs::oxen_hidden_dir(&repo.path).join(COMMIT_COUNT_DIR);
-            util::fs::create_dir_all(&db_path)?;
-
-            // Held outside COMMIT_COUNT_DBS so the cache cannot hand this handle back and every
-            // open below has to survive a real LOCK collision.
-            let blocker: DB = DB::open(&opts::default(), dunce::simplified(&db_path))?;
-            let collision = DB::open(&opts::default(), dunce::simplified(&db_path))
-                .expect_err("a second open of a locked path must fail");
-            assert!(
-                db::is_lock_collision(&collision),
-                "expected a LOCK collision, got: {collision}"
-            );
-
-            // The LOCK is never released here, so the open exhausts its retries. Spending the
-            // whole retry window proves it waited instead of surfacing the first collision.
-            let start = std::time::Instant::now();
-            let err = open_commit_count_db(&repo).expect_err("open under a held LOCK must fail");
-            let elapsed = start.elapsed();
-            assert!(
-                elapsed >= db::OPEN_RETRY_INTERVAL * (db::OPEN_RETRIES - 1),
-                "open gave up after {elapsed:?}, before exhausting its retries"
-            );
-            let msg = err.to_string();
-            assert!(
-                msg.contains("LOCK") || msg.contains("lock file"),
-                "expected a LOCK error, got: {msg}"
-            );
-
-            // Releasing the LOCK part way through the retry window lets the open through.
-            let releaser = std::thread::spawn(move || {
-                sleep(db::OPEN_RETRY_INTERVAL * 10);
-                drop(blocker);
-            });
-            open_commit_count_db(&repo)?;
-            releaser.join().expect("join releaser");
+            cache_count(cache.as_ref(), "abc123", 7)?;
+            assert_eq!(get_cached_count(cache.as_ref(), "abc123")?, Some(7));
 
             Ok(())
         })

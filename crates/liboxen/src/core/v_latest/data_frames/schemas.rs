@@ -4,18 +4,18 @@
 //!
 
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use rmp_serde::Serializer;
-use rocksdb::DB;
-use rocksdb::IteratorMode;
 use serde::Serialize;
 use std::str;
 
 use crate::constants;
-use crate::core::db;
 
-use crate::core::staged::staged_db_manager::get_staged_db_manager;
+use crate::core::db::kv::KvEngine;
+use crate::core::staged::staged_db_manager::{get_staged_db_manager, staged_store};
 use crate::core::v_latest::index::CommitMerkleTree;
 use crate::error::OxenError;
 use crate::model::MerkleHash;
@@ -100,7 +100,7 @@ pub fn get_staged(
         return Ok(None);
     };
 
-    log::debug!("get_staged({:?}) from db {:?}", key, db.path());
+    log::debug!("get_staged({key:?}) from the staged db");
     let bytes = key.as_bytes();
     match db.get(bytes) {
         Ok(Some(value)) => {
@@ -138,27 +138,35 @@ pub fn list_staged(repo: &LocalRepository) -> Result<HashMap<PathBuf, Schema>, O
         return Ok(results);
     };
 
-    let iter = db.iterator(IteratorMode::Start);
-    for item in iter {
-        match item {
-            Ok((key, value)) => {
-                let key = str::from_utf8(&key)?;
-                // try deserialize
-                let val: StagedMerkleTreeNode = rmp_serde::from_slice(&value)?;
-                // The staged db also holds directories and non-tabular files; they have no schema.
-                if let Some(schema) = db_val_to_schema(&val) {
-                    results.insert(PathBuf::from(key), schema);
-                }
+    let mut failed = None;
+    db.scan(&mut |key, value| {
+        let key = match str::from_utf8(key) {
+            Ok(key) => key,
+            Err(err) => {
+                failed = Some(OxenError::basic_str(format!(
+                    "Could not read utf8 key: {err}"
+                )));
+                return Ok(ControlFlow::Break(()));
             }
-            _ => {
-                return Err(OxenError::basic_str(
-                    "Could not read iterate over db values",
-                ));
+        };
+        // try deserialize
+        let val: StagedMerkleTreeNode = match rmp_serde::from_slice(value) {
+            Ok(val) => val,
+            Err(err) => {
+                failed = Some(err.into());
+                return Ok(ControlFlow::Break(()));
             }
+        };
+        // The staged db also holds directories and non-tabular files; they have no schema.
+        if let Some(schema) = db_val_to_schema(&val) {
+            results.insert(PathBuf::from(key), schema);
         }
+        Ok(ControlFlow::Continue(()))
+    })?;
+    match failed {
+        Some(err) => Err(err),
+        None => Ok(results),
     }
-
-    Ok(results)
 }
 
 /// Schema on a staged node, or `None` when the node carries none. The staged db
@@ -412,28 +420,17 @@ pub fn add_column_metadata(
     Ok(results)
 }
 
-pub fn get_staged_db(repo: &LocalRepository) -> Result<DB, OxenError> {
-    let path = staged_db_path(&repo.path)?;
-    let opts = db::key_val::opts::default();
-    let db: DB = DB::open(&opts, dunce::simplified(&path))?;
-    Ok(db)
+/// The repository's staged store, which holds staged schemas alongside the staged entries.
+pub(crate) fn get_staged_db(repo: &LocalRepository) -> Result<Arc<dyn KvEngine>, OxenError> {
+    Ok(staged_store(&repo.path, repo.kv_backend()))
 }
 
-pub fn get_staged_db_read_only(repo: &LocalRepository) -> Result<Option<DB>, OxenError> {
-    let path = staged_db_path_no_side_effects(&repo.path)?;
-    let opts = db::key_val::opts::default();
-
-    if !path.exists() {
-        Ok(None)
-    } else {
-        match DB::open_for_read_only(&opts, dunce::simplified(&path), false) {
-            Ok(db) => Ok(Some(db)),
-            Err(err) => {
-                log::debug!("Failed to open database in read-only mode: {err:?}");
-                Ok(None)
-            }
-        }
-    }
+/// The repository's staged store, or `None` when nothing has been staged yet.
+pub(crate) fn get_staged_db_read_only(
+    repo: &LocalRepository,
+) -> Result<Option<Arc<dyn KvEngine>>, OxenError> {
+    let staged_db = staged_store(&repo.path, repo.kv_backend());
+    Ok(staged_db.exists().then_some(staged_db))
 }
 
 pub fn staged_db_path(path: &Path) -> Result<PathBuf, OxenError> {

@@ -570,10 +570,10 @@ async fn push_commits(
                             .await?;
                         log::debug!("created nodes");
 
-                        api::client::commits::post_commits_dir_hashes_to_server(
+                        api::client::commits::post_dir_hashes_to_server(
                             repo,
                             remote_repo,
-                            &vec![commit],
+                            &[commit],
                         )
                         .await?;
                         Ok::<(), OxenError>(())

@@ -152,6 +152,20 @@ impl PyRemoteRepo {
         Ok(self.repo()?.storage_kind.to_string())
     }
 
+    fn key_value_backend(&self) -> Result<Option<String>, PyOxenError> {
+        Ok(self
+            .repo()?
+            .key_value_backend
+            .map(|backend| backend.to_string()))
+    }
+
+    fn merkle_node_backend(&self) -> Result<Option<String>, PyOxenError> {
+        Ok(self
+            .repo()?
+            .merkle_node_backend
+            .map(|backend| backend.to_string()))
+    }
+
     fn set_revision(&mut self, new_revision: String) {
         self.revision = Some(new_revision);
     }
