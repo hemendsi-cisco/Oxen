@@ -90,6 +90,19 @@ Every argument naming an engine, in `oxen-server`, is named for the config key i
 
 **redb** is pure Rust and also gives a real transaction, so it works like LMDB rather than like RocksDB, with no map size to size up front. A store is one `store.redb` file inside the store's directory. Databases open in `ConcurrencyMode::MultiWriter` rather than redb's default, which locks the whole file against every other process: a redb store has to be reachable from more than one process the way an LMDB env is, or a second `oxen-server` on a sync dir could not so much as open the name table. The mode is a property of the handle rather than of the file, so every open goes through one constructor that asks for it. Opens still go through a `WeakDbCache` registry, which keeps a process to one handle per file so concurrent handles don't serialize against each other through file locking. Snapshots (used by `oxen save`) are copied entry by entry out of one read transaction rather than by copying the file, so an archive is a consistent point-in-time database even while the store stays in use.
 
+### Shared filesystems and stale handles
+
+Each engine caches its open handles — the redb and RocksDB registries keep 256 warm, and an engine instance holds its own until it is dropped — so a handle outlives the operation that opened it by design. On a local filesystem that is free: a file stays readable through an open descriptor even after its directory entry is removed. On NFS and EFS it is not. Once the inode is gone the kernel answers every read through that descriptor with `ESTALE`, and it never clears on its own.
+
+Two servers on one shared sync dir reach this routinely, because the eviction that is supposed to prevent it (`forget` and `forget_prefix`, called around every move and removal) only reaches the calling process's registries. A placement, delete, or migration on one server says nothing to another server's cache.
+
+So each engine recognizes the condition and drops the handle rather than failing the same way forever. `KvError::is_stale_handle` walks an error's source chain for an `ESTALE` `io::Error`, with a fallback to the message text for RocksDB, which stringifies its failures and keeps no chain to walk. What happens next depends on whose body the operation is running:
+
+- An operation whose body belongs to the engine — `get`, `contains`, `put`, `delete`, `open`, and RocksDB's `sync` — drops the handle and runs once more against a freshly opened one, so the caller never sees the failure. It first checks the store still exists, since opening a store **creates** one, and a reopen after a peer removed the store would answer out of a new empty store instead of reporting what happened.
+- An operation carrying a caller's body — `transact`, `write_batch`, `read_snapshot`, and the scans, whose visitor may already have been handed entries — drops the handle and returns `KvError::StaleHandle`. Re-running a body that may already have had an effect is not this layer's decision. `oxen-server` answers that with HTTP 503 rather than the 500 a read failure otherwise gets, since the next request opens the store again.
+
+This makes a process recover on its own from a peer having moved a store. It is not coordination between the two: the repository gate in `core/repo_locks.rs`, the in-flight commit ids in `repositories/commits/commit_writer.rs`, and the upload registry in `repositories/versions/uploads.rs` are all process-local, so two servers writing to one repository are not serialized by anything above the engine's own single-writer rule.
+
 ### Engines a build carries
 
 `rocksdb`, `lmdb`, and `redb` are Cargo features on `liboxen`, and `oxen-server`, the CLI, and the Python bindings each pass them through. All three are on by default, so an ordinary build reads a repository on any engine and nothing about an existing build or CI changes.

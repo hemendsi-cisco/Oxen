@@ -39,7 +39,9 @@ pub(crate) mod rocks_opts;
 pub use backend::KvBackend;
 pub(crate) use backend::create_kv_store;
 pub(crate) use engine::{KvBatch, KvEngine, KvEngineExt, KvRead, KvTxn, ScanVisitor};
-pub(crate) use kv_error::KvError;
+// Public because `OxenError::Kv` carries it, so `oxen-server` matches on its variants to decide
+// a response, as it does with `MerkleDbError` and `TabularError`.
+pub use kv_error::KvError;
 pub(crate) use lmdb_config::LmdbConfig;
 #[cfg(feature = "lmdb")]
 pub(crate) use lmdb_engine::LmdbKvEngine;

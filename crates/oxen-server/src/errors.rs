@@ -5,6 +5,7 @@ use derive_more::{Display, Error};
 use liboxen::constants;
 use liboxen::core::db::data_frames::DataFrameError;
 use liboxen::core::db::data_frames::engine::TabularError;
+use liboxen::core::db::kv::KvError;
 use liboxen::core::db::merkle_node::merkle_node_db::MerkleDbError;
 use liboxen::error::{OxenError, PathBufError, StringError};
 use liboxen::model::{Branch, Workspace};
@@ -921,6 +922,25 @@ impl error::ResponseError for OxenHttpError {
                             "status_message": MSG_BAD_REQUEST,
                         });
                         HttpResponse::BadRequest().json(error_json)
+                    }
+                    OxenError::Kv(KvError::StaleHandle { path }) => {
+                        // The engine has already dropped the handle, so the next request opens
+                        // the store again: this is worth retrying rather than a settled failure,
+                        // which is what separates it from the 500 a read failure otherwise gets.
+                        tracing::error!(
+                            file.path = %path.display(),
+                            "A key-value store was moved or removed by another process"
+                        );
+                        let error_json = json!({
+                            "error": {
+                                "type": "stale_store_handle",
+                                "title": "Storage Temporarily Unavailable",
+                                "detail": "Another process moved or removed a store this server had open. The handle has been dropped; retry the request.",
+                            },
+                            "status": STATUS_ERROR,
+                            "status_message": MSG_INTERNAL_SERVER_ERROR,
+                        });
+                        HttpResponse::ServiceUnavailable().json(error_json)
                     }
                     OxenError::MerkleNodesOnFilesystem(_) => {
                         log::warn!("Repository still on the filesystem merkle node backend");

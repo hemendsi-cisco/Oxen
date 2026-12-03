@@ -19,9 +19,10 @@ use std::fmt;
 use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock};
 
 use bytes::Bytes;
+use parking_lot::RwLock;
 use redb::{
     ConcurrencyMode, Database, ReadableDatabase, ReadableTable, Table, TableDefinition, TableError,
 };
@@ -96,7 +97,8 @@ pub(crate) fn store_exists(dir: &Path) -> bool {
 /// fail, and leaves nothing on disk.
 pub(crate) struct RedbKvEngine {
     dir: PathBuf,
-    db: OnceLock<Arc<Database>>,
+    /// Cleared when a handle turns out to have outlived its file, so it cannot be a `OnceLock`.
+    db: RwLock<Option<Arc<Database>>>,
     registry: &'static LazyLock<WeakDbCache<Database>>,
 }
 
@@ -113,7 +115,7 @@ impl RedbKvEngine {
     pub(crate) fn new(dir: &Path) -> Self {
         RedbKvEngine {
             dir: dir.to_path_buf(),
-            db: OnceLock::new(),
+            db: RwLock::new(None),
             registry: &REDB_DBS,
         }
     }
@@ -123,15 +125,15 @@ impl RedbKvEngine {
     pub(crate) fn owned(dir: &Path) -> Self {
         RedbKvEngine {
             dir: dir.to_path_buf(),
-            db: OnceLock::new(),
+            db: RwLock::new(None),
             registry: &REDB_OWNED_DBS,
         }
     }
 
     /// The shared handle for this store's directory, opening it when no live handle exists.
-    fn opened(&self) -> Result<&Arc<Database>, KvError> {
-        if let Some(db) = self.db.get() {
-            return Ok(db);
+    fn opened(&self) -> Result<Arc<Database>, KvError> {
+        if let Some(db) = self.db.read().as_ref() {
+            return Ok(Arc::clone(db));
         }
         let opened = self.registry.get_or_open(&self.dir, || {
             util::fs::create_dir_all(&self.dir).map_err(|err| self.open_failed(err))?;
@@ -139,7 +141,58 @@ impl RedbKvEngine {
         })?;
         // A concurrent caller may have won the race to fill the slot; both hold the same handle,
         // because the registry opens a path at most once.
-        Ok(self.db.get_or_init(|| opened))
+        Ok(Arc::clone(
+            self.db.write().get_or_insert_with(|| Arc::clone(&opened)),
+        ))
+    }
+
+    /// Drops this process's handle on the store, so the next operation opens a fresh one.
+    ///
+    /// The registry entry goes with it: leaving it would hand the reopen the very handle that
+    /// turned out to be stale.
+    fn forget_handle(&self) {
+        *self.db.write() = None;
+        self.registry.forget(&self.dir);
+    }
+
+    /// Runs `op`, and when it fails because this process's handle outlived the file it was opened
+    /// on, drops that handle and runs `op` once more against a freshly opened one.
+    ///
+    /// Only for an operation this module can run twice. One that runs a caller's body goes
+    /// through [`Self::surfacing_stale`] instead.
+    fn retrying_stale<R>(&self, op: impl Fn() -> Result<R, KvError>) -> Result<R, KvError> {
+        match op() {
+            Err(err) if err.is_stale_handle() => {
+                self.forget_handle();
+                // Opening a store creates one that is absent, so reopening after a peer removed
+                // this store would answer the retry out of a new empty store rather than report
+                // that the store is gone.
+                if !store_exists(&self.dir) {
+                    return Err(KvError::StaleHandle {
+                        path: self.dir.clone(),
+                    });
+                }
+                op()
+            }
+            result => result,
+        }
+    }
+
+    /// Drops this process's handle on a stale-handle failure and reports the condition, leaving
+    /// the retry to the caller.
+    ///
+    /// This is what an operation carrying a caller's body gets: the body may already have run and
+    /// had an effect, and running it a second time is not this layer's decision to make.
+    fn surfacing_stale<R>(&self, result: Result<R, KvError>) -> Result<R, KvError> {
+        match result {
+            Err(err) if err.is_stale_handle() => {
+                self.forget_handle();
+                Err(KvError::StaleHandle {
+                    path: self.dir.clone(),
+                })
+            }
+            result => result,
+        }
     }
 
     fn open_failed(&self, err: impl std::error::Error + Send + Sync + 'static) -> KvError {
@@ -221,41 +274,50 @@ fn scan_prefix(
 
 impl KvRead for RedbKvEngine {
     fn get(&self, key: &[u8]) -> Result<Option<Bytes>, KvError> {
-        self.read(None, |table| {
-            let value = table.get(key).map_err(read_failed)?;
-            Ok(value.map(|value| Bytes::copy_from_slice(value.value())))
+        self.retrying_stale(|| {
+            self.read(None, |table| {
+                let value = table.get(key).map_err(read_failed)?;
+                Ok(value.map(|value| Bytes::copy_from_slice(value.value())))
+            })
         })
     }
 
     fn prefix_scan(&self, prefix: &[u8], visit: ScanVisitor<'_>) -> Result<(), KvError> {
-        self.read((), |table| scan_prefix(table, prefix, visit))
+        // Not retried: the visitor is the caller's, and a scan that failed part way has already
+        // handed it entries that a second pass would repeat.
+        self.surfacing_stale(self.read((), |table| scan_prefix(table, prefix, visit)))
     }
 }
 
 impl KvEngine for RedbKvEngine {
     fn contains(&self, key: &[u8]) -> Result<bool, KvError> {
-        self.read(false, |table| {
-            Ok(table.get(key).map_err(read_failed)?.is_some())
+        self.retrying_stale(|| {
+            self.read(false, |table| {
+                Ok(table.get(key).map_err(read_failed)?.is_some())
+            })
         })
     }
 
     fn put(&self, key: &[u8], value: &[u8]) -> Result<(), KvError> {
-        self.write(|table| {
-            table.insert(key, value).map_err(write_failed)?;
-            Ok(())
+        self.retrying_stale(|| {
+            self.write(|table| {
+                table.insert(key, value).map_err(write_failed)?;
+                Ok(())
+            })
         })
     }
 
     fn delete(&self, key: &[u8]) -> Result<(), KvError> {
-        self.write(|table| {
-            table.remove(key).map_err(write_failed)?;
-            Ok(())
+        self.retrying_stale(|| {
+            self.write(|table| {
+                table.remove(key).map_err(write_failed)?;
+                Ok(())
+            })
         })
     }
 
     fn open(&self) -> Result<(), KvError> {
-        self.opened()?;
-        Ok(())
+        self.retrying_stale(|| self.opened().map(|_| ()))
     }
 
     fn exists(&self) -> bool {
@@ -297,14 +359,14 @@ impl KvEngine for RedbKvEngine {
         &self,
         body: &mut dyn FnMut(&mut dyn KvTxn) -> Result<(), KvError>,
     ) -> Result<(), KvError> {
-        self.write(|table| body(&mut RedbTxn { table }))
+        self.surfacing_stale(self.write(|table| body(&mut RedbTxn { table })))
     }
 
     fn write_batch(
         &self,
         body: &mut dyn FnMut(&mut dyn KvBatch) -> Result<(), KvError>,
     ) -> Result<(), KvError> {
-        self.write(|table| {
+        self.surfacing_stale(self.write(|table| {
             let mut batch = RedbBatch {
                 table,
                 failed: None,
@@ -314,24 +376,26 @@ impl KvEngine for RedbKvEngine {
                 Some(err) => Err(err),
                 None => Ok(()),
             }
-        })
+        }))
     }
 
     fn read_snapshot(
         &self,
         body: &mut dyn FnMut(&dyn KvRead) -> Result<(), KvError>,
     ) -> Result<(), KvError> {
-        let db = self.opened()?;
-        let txn = db.begin_read().map_err(read_failed)?;
-        match txn.open_table(TABLE) {
-            Ok(table) => body(&RedbReader {
-                table: Some(&table),
-            }),
-            // Nothing has been written yet, so the table the first write creates is not there and
-            // every read in the body reports the store empty.
-            Err(TableError::TableDoesNotExist(_)) => body(&RedbReader { table: None }),
-            Err(err) => Err(read_failed(err)),
-        }
+        self.surfacing_stale((|| {
+            let db = self.opened()?;
+            let txn = db.begin_read().map_err(read_failed)?;
+            match txn.open_table(TABLE) {
+                Ok(table) => body(&RedbReader {
+                    table: Some(&table),
+                }),
+                // Nothing has been written yet, so the table the first write creates is not there
+                // and every read in the body reports the store empty.
+                Err(TableError::TableDoesNotExist(_)) => body(&RedbReader { table: None }),
+                Err(err) => Err(read_failed(err)),
+            }
+        })())
     }
 }
 
@@ -628,6 +692,23 @@ mod tests {
             engine.get(b"from-second")?.as_deref(),
             Some(b"v".as_slice()),
             "two handles on one directory must be the same database"
+        );
+
+        // Dropping a handle is how an engine recovers from one that outlived its file, so the
+        // next operation has to open the store again rather than fail or read it empty. The other
+        // engine holds the database open across this, which is the case the reopen meets in a
+        // server: a second caller is mid-request on the same store.
+        engine.forget_handle();
+        assert_eq!(
+            engine.get(b"k")?.as_deref(),
+            Some(b"v".as_slice()),
+            "an engine that dropped its handle did not open the store again"
+        );
+        engine.put(b"after-reopen", b"v")?;
+        assert_eq!(
+            second.get(b"after-reopen")?.as_deref(),
+            Some(b"v".as_slice()),
+            "a reopened handle wrote to a different database than its peer reads"
         );
         Ok(())
     }

@@ -17,7 +17,7 @@ use std::fmt;
 use std::num::NonZeroUsize;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock};
 use std::thread::sleep;
 
 use bytes::Bytes;
@@ -72,7 +72,8 @@ const ROCKS_CURRENT_FILE: &str = "CURRENT";
 /// never reads.
 pub(crate) struct RocksKvEngine {
     dir: PathBuf,
-    db: OnceLock<Arc<RwLock<DB>>>,
+    /// Cleared when a handle turns out to have outlived its files, so it cannot be a `OnceLock`.
+    db: RwLock<Option<Arc<RwLock<DB>>>>,
 }
 
 impl fmt::Debug for RocksKvEngine {
@@ -88,14 +89,14 @@ impl RocksKvEngine {
     pub(crate) fn new(dir: &Path) -> Self {
         Self {
             dir: dir.to_path_buf(),
-            db: OnceLock::new(),
+            db: RwLock::new(None),
         }
     }
 
     /// The shared handle for this store's directory, opening it when no live handle exists.
-    fn opened(&self) -> Result<&Arc<RwLock<DB>>, KvError> {
-        if let Some(db) = self.db.get() {
-            return Ok(db);
+    fn opened(&self) -> Result<Arc<RwLock<DB>>, KvError> {
+        if let Some(db) = self.db.read().as_ref() {
+            return Ok(Arc::clone(db));
         }
         let opened = ROCKS_DBS.get_or_open(&self.dir, || {
             util::fs::create_dir_all(&self.dir).map_err(|err| KvError::Open {
@@ -112,7 +113,58 @@ impl RocksKvEngine {
         })?;
         // A concurrent caller may have won the race to fill the slot; both hold the same handle,
         // because the registry opens a path at most once.
-        Ok(self.db.get_or_init(|| opened))
+        Ok(Arc::clone(
+            self.db.write().get_or_insert_with(|| Arc::clone(&opened)),
+        ))
+    }
+
+    /// Drops this process's handle on the store, so the next operation opens a fresh one.
+    ///
+    /// The registry entry goes with it: leaving it would hand the reopen the very handle that
+    /// turned out to be stale.
+    fn forget_handle(&self) {
+        *self.db.write() = None;
+        ROCKS_DBS.forget(&self.dir);
+    }
+
+    /// Runs `op`, and when it fails because this process's handle outlived the files it was
+    /// opened on, drops that handle and runs `op` once more against a freshly opened one.
+    ///
+    /// Only for an operation this module can run twice. One that runs a caller's body goes
+    /// through [`Self::surfacing_stale`] instead.
+    fn retrying_stale<R>(&self, op: impl Fn() -> Result<R, KvError>) -> Result<R, KvError> {
+        match op() {
+            Err(err) if err.is_stale_handle() => {
+                self.forget_handle();
+                // Opening a store creates one that is absent, so reopening after a peer removed
+                // this store would answer the retry out of a new empty store rather than report
+                // that the store is gone.
+                if !self.exists() {
+                    return Err(KvError::StaleHandle {
+                        path: self.dir.clone(),
+                    });
+                }
+                op()
+            }
+            result => result,
+        }
+    }
+
+    /// Drops this process's handle on a stale-handle failure and reports the condition, leaving
+    /// the retry to the caller.
+    ///
+    /// This is what an operation carrying a caller's body gets: the body may already have run and
+    /// had an effect, and running it a second time is not this layer's decision to make.
+    fn surfacing_stale<R>(&self, result: Result<R, KvError>) -> Result<R, KvError> {
+        match result {
+            Err(err) if err.is_stale_handle() => {
+                self.forget_handle();
+                Err(KvError::StaleHandle {
+                    path: self.dir.clone(),
+                })
+            }
+            result => result,
+        }
     }
 }
 
@@ -137,53 +189,72 @@ fn visit_entries(
 
 impl KvRead for RocksKvEngine {
     fn get(&self, key: &[u8]) -> Result<Option<Bytes>, KvError> {
-        let db = self.opened()?.read();
-        let value = db.get(key).map_err(|err| KvError::Read(Box::new(err)))?;
-        Ok(value.map(Bytes::from))
+        self.retrying_stale(|| {
+            let db = self.opened()?;
+            let db = db.read();
+            let value = db.get(key).map_err(|err| KvError::Read(Box::new(err)))?;
+            Ok(value.map(Bytes::from))
+        })
     }
 
+    // Neither scan is retried: the visitor is the caller's, and a scan that failed part way has
+    // already handed it entries that a second pass would repeat.
     fn scan(&self, visit: ScanVisitor<'_>) -> Result<(), KvError> {
-        let db = self.opened()?.read();
-        visit_entries(db.iterator(IteratorMode::Start), visit, |_| false)
+        self.surfacing_stale((|| {
+            let db = self.opened()?;
+            let db = db.read();
+            visit_entries(db.iterator(IteratorMode::Start), visit, |_| false)
+        })())
     }
 
     fn prefix_scan(&self, prefix: &[u8], visit: ScanVisitor<'_>) -> Result<(), KvError> {
-        let db = self.opened()?.read();
-        let from = IteratorMode::From(prefix, Direction::Forward);
-        // Keys sort lexicographically, so the first key that does not carry the prefix ends the
-        // range and the scan stops rather than reading the rest of the database.
-        visit_entries(db.iterator(from), visit, |key| !key.starts_with(prefix))
+        self.surfacing_stale((|| {
+            let db = self.opened()?;
+            let db = db.read();
+            let from = IteratorMode::From(prefix, Direction::Forward);
+            // Keys sort lexicographically, so the first key that does not carry the prefix ends
+            // the range and the scan stops rather than reading the rest of the database.
+            visit_entries(db.iterator(from), visit, |key| !key.starts_with(prefix))
+        })())
     }
 }
 
 impl KvEngine for RocksKvEngine {
     fn contains(&self, key: &[u8]) -> Result<bool, KvError> {
-        let db = self.opened()?.read();
-        // `key_may_exist` is a bloom pre-filter that can report a false positive, so a hit is
-        // confirmed against the database before answering.
-        if !db.key_may_exist(key) {
-            return Ok(false);
-        }
-        let found = db
-            .get_pinned(key)
-            .map_err(|err| KvError::Read(Box::new(err)))?;
-        Ok(found.is_some())
+        self.retrying_stale(|| {
+            let db = self.opened()?;
+            let db = db.read();
+            // `key_may_exist` is a bloom pre-filter that can report a false positive, so a hit is
+            // confirmed against the database before answering.
+            if !db.key_may_exist(key) {
+                return Ok(false);
+            }
+            let found = db
+                .get_pinned(key)
+                .map_err(|err| KvError::Read(Box::new(err)))?;
+            Ok(found.is_some())
+        })
     }
 
     fn put(&self, key: &[u8], value: &[u8]) -> Result<(), KvError> {
-        let db = self.opened()?.read();
-        db.put(key, value)
-            .map_err(|err| KvError::Write(Box::new(err)))
+        self.retrying_stale(|| {
+            let db = self.opened()?;
+            let db = db.read();
+            db.put(key, value)
+                .map_err(|err| KvError::Write(Box::new(err)))
+        })
     }
 
     fn delete(&self, key: &[u8]) -> Result<(), KvError> {
-        let db = self.opened()?.read();
-        db.delete(key).map_err(|err| KvError::Write(Box::new(err)))
+        self.retrying_stale(|| {
+            let db = self.opened()?;
+            let db = db.read();
+            db.delete(key).map_err(|err| KvError::Write(Box::new(err)))
+        })
     }
 
     fn open(&self) -> Result<(), KvError> {
-        self.opened()?;
-        Ok(())
+        self.retrying_stale(|| self.opened().map(|_| ()))
     }
 
     fn exists(&self) -> bool {
@@ -191,15 +262,20 @@ impl KvEngine for RocksKvEngine {
     }
 
     fn sync(&self) -> Result<(), KvError> {
-        let db = self.opened()?.read();
-        // On Linux the `syncfs` below covers the WAL, so the WAL's own fsync would be redundant.
-        db.flush_wal(!cfg!(target_os = "linux"))
-            .map_err(|err| KvError::Sync(Box::new(err)))?;
-        util::fs::sync_filesystem(db.path()).map_err(|err| KvError::Sync(Box::new(err)))
+        self.retrying_stale(|| {
+            let db = self.opened()?;
+            let db = db.read();
+            // On Linux the `syncfs` below covers the WAL, so the WAL's own fsync would be
+            // redundant.
+            db.flush_wal(!cfg!(target_os = "linux"))
+                .map_err(|err| KvError::Sync(Box::new(err)))?;
+            util::fs::sync_filesystem(db.path()).map_err(|err| KvError::Sync(Box::new(err)))
+        })
     }
 
     fn snapshot_to(&self, dst_dir: &Path) -> Result<PathBuf, KvError> {
-        let db = self.opened()?.read();
+        let db = self.opened()?;
+        let db = db.read();
         let snapshot = |err: rocksdb::Error| KvError::Snapshot {
             dst: dst_dir.to_path_buf(),
             source: Box::new(err),
@@ -216,64 +292,75 @@ impl KvEngine for RocksKvEngine {
         &self,
         body: &mut dyn FnMut(&mut dyn KvTxn) -> Result<(), KvError>,
     ) -> Result<(), KvError> {
-        // The write guard is this engine's transaction: it excludes every other writer for the
-        // store from the body's first read through the commit below.
-        let db = self.opened()?.write();
-        let mut txn = RocksTxn {
-            db: &db,
-            pending: BTreeMap::new(),
-            cleared: false,
-        };
-        body(&mut txn)?;
-        let RocksTxn {
-            pending, cleared, ..
-        } = txn;
+        self.surfacing_stale((|| {
+            // The write guard is this engine's transaction: it excludes every other writer for
+            // the store from the body's first read through the commit below.
+            let db = self.opened()?;
+            let db = db.write();
+            let mut txn = RocksTxn {
+                db: &db,
+                pending: BTreeMap::new(),
+                cleared: false,
+            };
+            body(&mut txn)?;
+            let RocksTxn {
+                pending, cleared, ..
+            } = txn;
 
-        let mut batch = WriteBatch::default();
-        if cleared {
-            for item in db.iterator(IteratorMode::Start) {
-                let (key, _) = item.map_err(|err| KvError::Read(Box::new(err)))?;
-                batch.delete(key);
+            let mut batch = WriteBatch::default();
+            if cleared {
+                for item in db.iterator(IteratorMode::Start) {
+                    let (key, _) = item.map_err(|err| KvError::Read(Box::new(err)))?;
+                    batch.delete(key);
+                }
             }
-        }
-        for (key, value) in pending {
-            match value {
-                Some(value) => batch.put(key, value),
-                None => batch.delete(key),
+            for (key, value) in pending {
+                match value {
+                    Some(value) => batch.put(key, value),
+                    None => batch.delete(key),
+                }
             }
-        }
-        db.write(batch).map_err(|err| KvError::Write(Box::new(err)))
+            db.write(batch).map_err(|err| KvError::Write(Box::new(err)))
+        })())
     }
 
     fn write_batch(
         &self,
         body: &mut dyn FnMut(&mut dyn KvBatch) -> Result<(), KvError>,
     ) -> Result<(), KvError> {
-        // The read guard, not the write guard [`Self::transact`] takes: the body only fills an
-        // in-memory `WriteBatch`, and RocksDB applies one atomically, so the batch needs nothing
-        // excluded for its own sake. Taking the write guard would serialize every batch against
-        // every other one and against all readers, for no atomicity this does not already have.
-        // A `transact` still excludes batches, since it holds the write guard itself.
-        let db = self.opened()?.read();
-        let mut batch = RocksBatch {
-            batch: WriteBatch::default(),
-        };
-        body(&mut batch)?;
-        db.write(batch.batch)
-            .map_err(|err| KvError::Write(Box::new(err)))
+        self.surfacing_stale((|| {
+            // The read guard, not the write guard [`Self::transact`] takes: the body only fills
+            // an in-memory `WriteBatch`, and RocksDB applies one atomically, so the batch needs
+            // nothing excluded for its own sake. Taking the write guard would serialize every
+            // batch against every other one and against all readers, for no atomicity this does
+            // not already have. A `transact` still excludes batches, since it holds the write
+            // guard itself.
+            let db = self.opened()?;
+            let db = db.read();
+            let mut batch = RocksBatch {
+                batch: WriteBatch::default(),
+            };
+            body(&mut batch)?;
+            db.write(batch.batch)
+                .map_err(|err| KvError::Write(Box::new(err)))
+        })())
     }
 
     fn read_snapshot(
         &self,
         body: &mut dyn FnMut(&dyn KvRead) -> Result<(), KvError>,
     ) -> Result<(), KvError> {
-        let db = self.opened()?.read();
-        // A RocksDB snapshot, so the body reads one state of the store even though the single-key
-        // writes above it hold only the read guard and can land while the body runs.
-        let snapshot = db.snapshot();
-        body(&RocksReader {
-            snapshot: &snapshot,
-        })
+        self.surfacing_stale((|| {
+            let db = self.opened()?;
+            let db = db.read();
+            // A RocksDB snapshot, so the body reads one state of the store even though the
+            // single-key writes above it hold only the read guard and can land while the body
+            // runs.
+            let snapshot = db.snapshot();
+            body(&RocksReader {
+                snapshot: &snapshot,
+            })
+        })())
     }
 }
 

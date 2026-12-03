@@ -71,6 +71,46 @@ impl<C: LmdbConfig> LmdbKvEngine<C> {
             },
         }
     }
+
+    /// Runs `op`, and when it fails because this process's env outlived the files it was opened
+    /// on, drops that env and runs `op` once more against a freshly opened one.
+    ///
+    /// Only for an operation this module can run twice. One that runs a caller's body goes
+    /// through [`Self::surfacing_stale`] instead.
+    fn retrying_stale<R>(&self, op: impl Fn() -> Result<R, KvError>) -> Result<R, KvError> {
+        match op() {
+            Err(err) if err.is_stale_handle() => {
+                self.store.slot.forget_handles();
+                // Opening a store creates one that is absent, so reopening after a peer removed
+                // this store would answer the retry out of a new empty env rather than report
+                // that the store is gone.
+                if !self.exists() {
+                    return Err(KvError::StaleHandle {
+                        path: self.store.slot.env_dir().to_path_buf(),
+                    });
+                }
+                op()
+            }
+            result => result,
+        }
+    }
+
+    /// Drops this process's env on a stale-handle failure and reports the condition, leaving the
+    /// retry to the caller.
+    ///
+    /// This is what an operation carrying a caller's body gets: the body may already have run and
+    /// had an effect, and running it a second time is not this layer's decision to make.
+    fn surfacing_stale<R>(&self, result: Result<R, KvError>) -> Result<R, KvError> {
+        match result {
+            Err(err) if err.is_stale_handle() => {
+                self.store.slot.forget_handles();
+                Err(KvError::StaleHandle {
+                    path: self.store.slot.env_dir().to_path_buf(),
+                })
+            }
+            result => result,
+        }
+    }
 }
 
 impl<C: LmdbConfig> fmt::Debug for LmdbKvEngine<C> {
@@ -132,36 +172,42 @@ impl From<LmdbLayerError> for KvError {
 impl<C: LmdbConfig> KvRead for LmdbKvEngine<C> {
     fn get(&self, key: &[u8]) -> Result<Option<Bytes>, KvError> {
         let key = stored_key(key)?;
-        self.store.read(|db, txn| Ok(db.get(txn, key)?))
+        self.retrying_stale(|| self.store.read(|db, txn| Ok(db.get(txn, key)?)))
     }
 
     fn prefix_scan(&self, prefix: &[u8], visit: ScanVisitor<'_>) -> Result<(), KvError> {
-        self.store
-            .read(|db, txn| scan_prefix(db, txn, prefix, visit))
+        // Not retried: the visitor is the caller's, and a scan that failed part way has already
+        // handed it entries that a second pass would repeat.
+        self.surfacing_stale(
+            self.store
+                .read(|db, txn| scan_prefix(db, txn, prefix, visit)),
+        )
     }
 }
 
 impl<C: LmdbConfig> KvEngine for LmdbKvEngine<C> {
     fn contains(&self, key: &[u8]) -> Result<bool, KvError> {
         let key = stored_key(key)?;
-        self.store.read(|db, txn| Ok(db.contains(txn, key)?))
+        self.retrying_stale(|| self.store.read(|db, txn| Ok(db.contains(txn, key)?)))
     }
 
     fn put(&self, key: &[u8], value: &[u8]) -> Result<(), KvError> {
         let key = stored_key(key)?;
-        self.store.write(|db, txn| Ok(db.put(txn, key, value)?))
+        self.retrying_stale(|| self.store.write(|db, txn| Ok(db.put(txn, key, value)?)))
     }
 
     fn delete(&self, key: &[u8]) -> Result<(), KvError> {
         let key = stored_key(key)?;
-        self.store.write(|db, txn| {
-            db.delete(txn, key)?;
-            Ok(())
+        self.retrying_stale(|| {
+            self.store.write(|db, txn| {
+                db.delete(txn, key)?;
+                Ok(())
+            })
         })
     }
 
     fn open(&self) -> Result<(), KvError> {
-        self.store.read(|_, _| Ok::<_, KvError>(()))
+        self.retrying_stale(|| self.store.read(|_, _| Ok::<_, KvError>(())))
     }
 
     fn exists(&self) -> bool {
@@ -182,14 +228,14 @@ impl<C: LmdbConfig> KvEngine for LmdbKvEngine<C> {
         &self,
         body: &mut dyn FnMut(&mut dyn KvTxn) -> Result<(), KvError>,
     ) -> Result<(), KvError> {
-        self.store.write(|db, txn| body(&mut LmdbTxn { db, txn }))
+        self.surfacing_stale(self.store.write(|db, txn| body(&mut LmdbTxn { db, txn })))
     }
 
     fn write_batch(
         &self,
         body: &mut dyn FnMut(&mut dyn KvBatch) -> Result<(), KvError>,
     ) -> Result<(), KvError> {
-        self.store.write(|db, txn| {
+        self.surfacing_stale(self.store.write(|db, txn| {
             let mut batch = LmdbBatch {
                 db,
                 txn,
@@ -200,14 +246,14 @@ impl<C: LmdbConfig> KvEngine for LmdbKvEngine<C> {
                 Some(err) => Err(err),
                 None => Ok(()),
             }
-        })
+        }))
     }
 
     fn read_snapshot(
         &self,
         body: &mut dyn FnMut(&dyn KvRead) -> Result<(), KvError>,
     ) -> Result<(), KvError> {
-        self.store.read(|db, txn| body(&LmdbReader { db, txn }))
+        self.surfacing_stale(self.store.read(|db, txn| body(&LmdbReader { db, txn })))
     }
 }
 

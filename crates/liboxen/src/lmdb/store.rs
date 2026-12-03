@@ -13,10 +13,11 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use bytesize::ByteSize;
 use heed::{RoTxn, RwTxn, WithoutTls};
+use parking_lot::RwLock;
 
 use super::env_registry::{SharedEnv, open_shared_env};
 use super::lmdb_db::LmdbDb;
@@ -28,9 +29,12 @@ use super::txn::{with_read_txn, with_write_txn};
 /// opened them. Holding the opened handles keeps the env live.
 pub(crate) struct LmdbSlot {
     env_dir: PathBuf,
-    handles: OnceLock<LmdbHandles>,
+    /// Cleared when the env turns out to have outlived its files, so it cannot be a `OnceLock`.
+    handles: RwLock<Option<LmdbHandles>>,
 }
 
+/// Both handles are shared references to one env, so cloning a pair costs two refcount bumps.
+#[derive(Clone)]
 struct LmdbHandles {
     shared: Arc<SharedEnv>,
     db: LmdbDb,
@@ -41,13 +45,20 @@ impl LmdbSlot {
     pub(crate) fn new(env_dir: PathBuf) -> Self {
         LmdbSlot {
             env_dir,
-            handles: OnceLock::new(),
+            handles: RwLock::new(None),
         }
     }
 
     /// Where this slot's env lives, whether or not it has been opened.
     pub(crate) fn env_dir(&self) -> &Path {
         &self.env_dir
+    }
+
+    /// Drops this slot's handles on the env, so the next use opens it again.
+    ///
+    /// The registry holds envs weakly, so this closes the env unless another slot still holds it.
+    pub(crate) fn forget_handles(&self) {
+        *self.handles.write() = None;
     }
 }
 
@@ -61,16 +72,20 @@ impl fmt::Debug for LmdbSlot {
 
 /// `store`'s env and database, opening the env (and creating it if absent) on the first call and
 /// returning the cached handles after.
-fn opened<S: LmdbStore + ?Sized>(store: &S) -> Result<&LmdbHandles, LmdbLayerError> {
+fn opened<S: LmdbStore + ?Sized>(store: &S) -> Result<LmdbHandles, LmdbLayerError> {
     let slot = store.lmdb_slot();
-    if let Some(handles) = slot.handles.get() {
-        return Ok(handles);
+    if let Some(handles) = slot.handles.read().as_ref() {
+        return Ok(handles.clone());
     }
     let shared = open_shared_env(&slot.env_dir, S::LMDB_MAP_SIZE)?;
     let db = shared.db(S::LMDB_DB_NAME)?;
-    // A racing caller may have filled the slot first. `get_or_init` keeps whichever handles landed
-    // and drops ours, which reference the same shared env.
-    Ok(slot.handles.get_or_init(|| LmdbHandles { shared, db }))
+    // A racing caller may have filled the slot first. Whichever handles landed are kept and ours
+    // dropped, since both reference the same shared env.
+    Ok(slot
+        .handles
+        .write()
+        .get_or_insert(LmdbHandles { shared, db })
+        .clone())
 }
 
 /// Shared lifecycle for an LMDB-backed store: one env opened on first use holding one database,

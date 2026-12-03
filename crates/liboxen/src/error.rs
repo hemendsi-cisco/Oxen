@@ -1075,6 +1075,9 @@ impl OxenError {
             Kv(KvError::NotCompiled { .. }) => {
                 "Use a build of oxen that has the engine, or convert the repository with `oxen-server migrate-backend` from a build that has both."
             }
+            Kv(KvError::StaleHandle { .. }) => {
+                "Another process moved or removed this store. Retry the operation; if it keeps failing, check whether the repository still exists."
+            }
             WorkspaceStagedDbCorrupted { .. } => {
                 "Recreate the workspace: `oxen workspace delete <id>` then re-create it."
             }
